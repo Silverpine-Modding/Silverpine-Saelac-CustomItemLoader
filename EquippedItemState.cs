@@ -24,6 +24,7 @@ internal static class EquippedItemState
         public string SpriteKey = "";
         public AttributeModifiersDefinition Basic = new();
         public List<ArmorSnapshot> Armor = new();
+        [JsonIgnore] internal List<ItemComponent_Clothing>? Clothing;
     }
     private static readonly Dictionary<Item, Snapshot> equipped = new();
     private static List<Snapshot> loaded = new();
@@ -48,6 +49,9 @@ internal static class EquippedItemState
 
     internal static void Dispose()
     {
+        generation++;
+        equipped.Clear();
+        loaded.Clear();
         ModSaveData.Loaded -= OnLoaded;
         registration?.Dispose();
         registration = null;
@@ -71,7 +75,10 @@ internal static class EquippedItemState
             ?? throw new System.IO.InvalidDataException("Missing equipment snapshot list.");
         if (records.Count > 10000 || records.Any(s => s == null ||
                 string.IsNullOrWhiteSpace(s.SpriteKey) || s.Basic == null || s.Armor == null ||
-                s.Armor.Any(a => a == null || a.Values == null || !Enum.IsDefined(typeof(Quality), a.Quality))) ||
+                s.Armor.Any(a => a == null || a.Values == null ||
+                    !a.Values.ContainsKey(DamageType.Normal) || !a.Values.ContainsKey(DamageType.True) ||
+                    !a.Values.ContainsKey(DamageType.Fire) || !a.Values.ContainsKey(DamageType.Frost) ||
+                    !Enum.IsDefined(typeof(Quality), a.Quality))) ||
             records.Select(s => s.Slot).Distinct().Count() != records.Count)
             throw new System.IO.InvalidDataException("Invalid equipment snapshot data.");
         loaded = records;
@@ -84,9 +91,9 @@ internal static class EquippedItemState
     {
         var result = new Snapshot { SpriteKey = item.spriteName };
         if (Plugin.AttributeModifiers.TryGetValue(item.spriteName, out var values))
-            result.Basic = JsonConvert.DeserializeObject<AttributeModifiersDefinition>(
-                JsonConvert.SerializeObject(values))!;
-        foreach (var clothing in item.GetItemComponents<ItemComponent_Clothing>())
+            result.Basic = values.Copy();
+        result.Clothing = item.GetItemComponents<ItemComponent_Clothing>();
+        foreach (var clothing in result.Clothing)
             result.Armor.Add(new ArmorSnapshot
             {
                 Values = new Dictionary<DamageType, int>(
@@ -100,7 +107,8 @@ internal static class EquippedItemState
     {
         saved = null!;
         if (clothing.item == null || !equipped.TryGetValue(clothing.item, out var snapshot)) return false;
-        int index = clothing.item.GetItemComponents<ItemComponent_Clothing>().IndexOf(clothing);
+        snapshot.Clothing ??= clothing.item.GetItemComponents<ItemComponent_Clothing>();
+        int index = snapshot.Clothing.IndexOf(clothing);
         if (index < 0 || index >= snapshot.Armor.Count) return false;
         saved = snapshot.Armor[index];
         return true;
@@ -141,6 +149,15 @@ internal static class EquippedItemState
         foreach (var pair in entries)
         {
             Item item = pair.Value;
+            if (item == null)
+            {
+                if (!loaded.Any(s => s.Slot == (int)pair.Key)) continue;
+                // Native inventory matching can fail when a saved pack is missing.
+                // A null value is not a valid occupant for the next EquipItem call.
+                player.equippedItems.Remove(pair.Key);
+                Plugin.Log.LogWarning("Could not resolve the saved custom item in slot " + pair.Key + ".");
+                continue;
+            }
             if (!IsCustom(item)) continue;
             var saved = loaded.FirstOrDefault(s => s.Slot == (int)pair.Key &&
                 string.Equals(s.SpriteKey, item.spriteName, StringComparison.OrdinalIgnoreCase));
@@ -153,15 +170,30 @@ internal static class EquippedItemState
 
         // Prefer occupants whose slot did not change. Displaced items remain in
         // inventory and have their saved contributions removed exactly once.
-        player.equippedItems.Clear();
-        var seen = new HashSet<Item>();
-        var displaced = new List<Item>();
-        foreach (var pair in entries.OrderBy(p => p.Value != null &&
-                     p.Key == p.Value.GetEquipmentSlotType() ? 0 : 1))
+        // The saved slot is authoritative for native and other mods' items.
+        // Vacate all changed custom slots first so two items can trade places.
+        var moved = new Dictionary<Item, EquipmentSlotType>();
+        var stationary = new HashSet<Item>();
+        foreach (var pair in entries)
         {
             Item item = pair.Value;
-            if (item == null || !seen.Add(item)) continue;
+            if (!IsCustom(item)) continue;
             EquipmentSlotType slot = item.GetEquipmentSlotType();
+            if (pair.Key == slot && slot != EquipmentSlotType.NotEquipable)
+            {
+                stationary.Add(item);
+                continue;
+            }
+            player.equippedItems.Remove(pair.Key);
+            moved[item] = slot;
+        }
+        if (moved.Count == 0) return;
+        var displaced = new List<Item>();
+        foreach (var pair in moved)
+        {
+            Item item = pair.Key;
+            if (stationary.Contains(item)) continue;
+            EquipmentSlotType slot = pair.Value;
             if (slot == EquipmentSlotType.NotEquipable || player.equippedItems.ContainsKey(slot))
                 displaced.Add(item);
             else player.equippedItems.Add(slot, item);

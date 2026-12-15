@@ -22,6 +22,30 @@ internal sealed class AttributeModifiersDefinition
 
     [JsonExtensionData]
     public IDictionary<string, JToken>? extensionValues;
+    private string? duplicateField;
+
+    [System.Runtime.Serialization.OnDeserialized]
+    private void NormalizeKeys(System.Runtime.Serialization.StreamingContext context)
+    {
+        if (extensionValues == null) return;
+        var normalized = new Dictionary<string, JToken>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in extensionValues)
+        {
+            if (normalized.TryAdd(pair.Key, pair.Value)) continue;
+            // Keep the original fields and reject only this row during validation.
+            duplicateField = pair.Key;
+            return;
+        }
+        extensionValues = normalized;
+    }
+
+    internal AttributeModifiersDefinition Copy()
+    {
+        var copy = (AttributeModifiersDefinition)MemberwiseClone();
+        copy.extensionValues = extensionValues?.ToDictionary(
+            p => p.Key, p => p.Value.DeepClone(), StringComparer.OrdinalIgnoreCase);
+        return copy;
+    }
 
     internal bool IsEmpty =>
         maxHealth == 0 &&
@@ -34,6 +58,8 @@ internal sealed class AttributeModifiersDefinition
 
     internal void Validate()
     {
+        if (duplicateField != null)
+            throw new InvalidDataException($"Duplicate attribute modifier '{duplicateField}' (IDs are case-insensitive).");
         ValidateInt(maxHealth, nameof(maxHealth));
         ValidateInt(maxEnergy, nameof(maxEnergy));
         ValidateInt(carryCapacity, nameof(carryCapacity));
@@ -49,7 +75,7 @@ internal sealed class AttributeModifiersDefinition
             if (!CustomAttributeModifierApi.IsValidId(pair.Key))
                 throw new InvalidDataException(
                     $"attributeModifiers field '{pair.Key}' has an invalid ID.");
-            if (pair.Value.Type != JTokenType.Integer &&
+            if (pair.Value == null || pair.Value.Type != JTokenType.Integer &&
                 pair.Value.Type != JTokenType.Float)
                 throw new InvalidDataException(
                     $"attributeModifiers.{pair.Key} must be a number.");
@@ -95,16 +121,17 @@ internal sealed class AttributeModifiersDefinition
         }
     }
 
-    internal float GetExtensionValue(string id)
+    internal float GetExtensionValue(string id) =>
+        CustomAttributeModifierApi.TryGetField(id) is { } field ? GetExtensionValue(field) : 0f;
+
+    internal float GetExtensionValue(CustomAttributeModifierField field)
     {
         if (extensionValues == null ||
-            !extensionValues.TryGetValue(id, out JToken token))
+            !extensionValues.TryGetValue(field.Id, out var token) || token == null ||
+            (token.Type != JTokenType.Integer && token.Type != JTokenType.Float))
             return 0f;
         float value = token.Value<float>();
-        CustomAttributeModifierField? field =
-            CustomAttributeModifierApi.TryGetField(id);
-        return field == null ||
-               value < field.Minimum ||
+        return value < field.Minimum ||
                value > field.Maximum ||
                float.IsNaN(value) ||
                float.IsInfinity(value)
@@ -133,12 +160,13 @@ internal sealed class AttributeModifiersDefinition
         AddSigned(lines, "Normal armor", normalArmor);
         AddSigned(lines, "Fire armor", fireArmor);
         AddSigned(lines, "Frost armor", frostArmor);
+        var kinds = extensionValues == null ? CustomAttributeItemKind.None : CustomAttributeModifierApi.GetItemKinds(item);
         foreach (CustomAttributeModifierField field in
                  CustomAttributeModifierApi.GetExtensionFields())
         {
-            if (!field.Supports(CustomAttributeModifierApi.GetItemKinds(item)))
+            if (!field.Supports(kinds))
                 continue;
-            float value = GetExtensionValue(field.Id);
+            float value = GetExtensionValue(field);
             if (!Mathf.Approximately(value, 0f))
                 lines.Add(field.FormatDescription(value));
         }
@@ -184,6 +212,7 @@ public static class CustomAttributeModifierApi
     private static readonly object Sync = new();
     private static readonly Dictionary<string, CustomAttributeModifierField>
         Fields = new(StringComparer.OrdinalIgnoreCase);
+    private static IReadOnlyList<CustomAttributeModifierField>? fieldSnapshot;
 
     public static CustomAttributeModifierField RegisterExtensionField(
         string id,
@@ -219,7 +248,7 @@ public static class CustomAttributeModifierApi
             allowedItemKinds);
         lock (Sync)
         {
-            if (Fields.TryGetValue(field.Id, out CustomAttributeModifierField existing))
+            if (Fields.TryGetValue(field.Id, out var existing))
             {
                 if (existing.IsEquivalent(field))
                     return existing;
@@ -227,6 +256,7 @@ public static class CustomAttributeModifierApi
                     $"Modifier field '{field.Id}' is already registered differently.");
             }
             Fields.Add(field.Id, field);
+            fieldSnapshot = null;
         }
         return field;
     }
@@ -235,10 +265,13 @@ public static class CustomAttributeModifierApi
         GetExtensionFields()
     {
         lock (Sync)
-            return Fields.Values.ToArray();
+            return fieldSnapshot ??= Array.AsReadOnly(Fields.Values.ToArray());
     }
 
-    public static float GetModifier(Item item, string id)
+    public static float GetModifier(Item item, string id) =>
+        TryGetField(id) is { } field ? ReadModifier(item, field) : 0f;
+
+    private static float ReadModifier(Item item, CustomAttributeModifierField field)
     {
         if (item == null || string.IsNullOrWhiteSpace(item.spriteName))
             return 0f;
@@ -247,27 +280,26 @@ public static class CustomAttributeModifierApi
                 item.spriteName,
                 out definition))
             return 0f;
-        CustomAttributeModifierField? field = TryGetField(id);
-        if (field == null || !field.Supports(GetItemKinds(item)))
-            return 0f;
-        return definition.GetExtensionValue(id);
+        float value = definition.GetExtensionValue(field);
+        return value != 0f && field.Supports(GetItemKinds(item)) ? value : 0f;
     }
 
     public static float GetEquippedModifierTotal(string id)
     {
         Player? player = Player.Instance;
-        if (player?.equippedItems == null)
+        if (player?.equippedItems == null || TryGetField(id) is not { } field)
             return 0f;
         float total = 0f;
         foreach (Item item in player.equippedItems.Values)
-            total += GetModifier(item, id);
+            total += ReadModifier(item, field);
         return total;
     }
 
     internal static CustomAttributeModifierField? TryGetField(string id)
     {
+        if (string.IsNullOrWhiteSpace(id)) return null;
         lock (Sync)
-            return Fields.TryGetValue(id, out CustomAttributeModifierField field)
+            return Fields.TryGetValue(id, out var field)
                 ? field
                 : null;
     }

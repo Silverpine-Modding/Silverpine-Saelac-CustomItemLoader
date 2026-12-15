@@ -22,7 +22,9 @@ internal static class PackRenameChecks
             AssetFiles.WriteCache(cache, new byte[] { 1, 2, 3 }, "render-key");
             check(draft.GetFolder(root, "herb.seeds.pack") == draftFolder,
                 "changing a draft ID retains its original artwork folder");
-            check(AssetFiles.CachePath(draftFolder, "herb.seeds.pack", "plant", "__addon_growth_3") == cache &&
+            check(!File.Exists(Path.Combine(draftFolder, ".cache", "pack-identities.map")),
+                "previewing an unsaved pack name does not publish a cache alias");
+            check(AssetFiles.CachePath(draftFolder, draft.CacheId("herb.seeds.pack"), "plant", "__addon_growth_3") == cache &&
                 File.ReadAllText(Path.ChangeExtension(cache, ".key")) == "render-key",
                 "renaming retains GLB-free artwork and keys for arbitrary addon variants");
             string path = draft.Save(root, "", "herb.seeds.pack", null,
@@ -52,6 +54,9 @@ internal static class PackRenameChecks
             check(Refuses(() => loaded.Save(root, finalPath, "rollback.pack", "second save", _ => throw new IOException("simulated disk error"))) &&
                 loaded.Folder == before && File.ReadAllText(finalPath) == "second save" && !Directory.Exists(Path.Combine(root, "rollback.pack")),
                 "a failed save rolls the folder back and preserves the original JSON");
+            check(PackCacheIdentity.Resolve(before, "rollback.pack") == "rollback.pack" &&
+                PackCacheIdentity.Resolve(before, "final.pack") == "my.item.pack",
+                "a failed JSON commit also restores the previous cache namespace");
             File.WriteAllText(finalPath, "external editor change");
             check(Refuses(() => loaded.Save(root, finalPath, "stale.pack", "second save", _ => throw new Exception("must not write"))) &&
                 File.ReadAllText(finalPath) == "external editor change" && !Directory.Exists(Path.Combine(root, "stale.pack")),

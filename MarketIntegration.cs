@@ -24,22 +24,15 @@ internal static class CustomItemMarketStartPatch
         IReadOnlyList<CustomItemInfo> customItems =
             CustomItemApi.GetRegisteredItems();
         CustomMarketStockRecovery.ReturnExcludedStock(__instance, warnIfFull: true);
+        var omitted = CustomMarketStockRecovery.ExcludedNames(customItems);
+        int excluded = __instance.marketItems.RemoveAll(entry => entry != null && omitted.Contains(entry.itemName));
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (MarketItem entry in __instance.marketItems)
+            if (entry != null) existing.Add(entry.itemName);
         int included = 0;
-        int excluded = 0;
         foreach (CustomItemInfo customItem in customItems)
         {
-            bool shouldInclude = ShouldInclude(customItem);
-
-            if (!shouldInclude)
-            {
-                int removed = __instance.marketItems.RemoveAll(entry =>
-                    IsEntryFor(entry, customItem.DisplayName));
-                excluded += removed;
-                continue;
-            }
-
-            if (__instance.marketItems.Exists(entry =>
-                    IsEntryFor(entry, customItem.DisplayName)))
+            if (omitted.Contains(customItem.DisplayName) || !existing.Add(customItem.DisplayName))
                 continue;
 
             Item item = customItem.Template;
@@ -68,12 +61,6 @@ internal static class CustomItemMarketStartPatch
         _ => IsAutomaticallyIncluded(item.Template)
     };
 
-    private static bool IsEntryFor(MarketItem? entry, string itemName) =>
-        entry != null &&
-        string.Equals(
-            entry.itemName,
-            itemName,
-            StringComparison.OrdinalIgnoreCase);
 }
 
 [HarmonyPatch(typeof(Market), "SellStock")]
@@ -81,17 +68,27 @@ internal static class CustomMarketStockRecovery
 {
     private static readonly FieldInfo Stock = AccessTools.Field(typeof(Market), "marketInventory");
     private static readonly FieldInfo Crate = AccessTools.Field(typeof(Market), "worldInventory");
+    private static IReadOnlyList<CustomItemInfo>? indexedItems;
+    private static readonly HashSet<string> omitted = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static HashSet<string> ExcludedNames(IReadOnlyList<CustomItemInfo> items)
+    {
+        if (ReferenceEquals(items, indexedItems)) return omitted;
+        omitted.Clear();
+        foreach (CustomItemInfo item in items)
+            if (!CustomItemMarketStartPatch.ShouldInclude(item)) omitted.Add(item.DisplayName);
+        indexedItems = items;
+        return omitted;
+    }
 
     private static void Prefix(Market __instance) => ReturnExcludedStock(__instance, warnIfFull: false);
 
     internal static void ReturnExcludedStock(Market market, bool warnIfFull)
     {
+        var excluded = ExcludedNames(CustomItemApi.GetRegisteredItems());
+        if (excluded.Count == 0) return;
         if (Stock.GetValue(market) is not Inventory source ||
             Crate.GetValue(market) is not WorldInventory world || world.inventory == null) return;
-        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (CustomItemInfo item in CustomItemApi.GetRegisteredItems())
-            if (!CustomItemMarketStartPatch.ShouldInclude(item)) excluded.Add(item.DisplayName);
-        if (excluded.Count == 0) return;
         int remaining = MarketStockRecovery.ReturnToCrate(source, world.inventory, excluded);
         if (remaining > 0 && warnIfFull)
             Plugin.Log.LogWarning($"{remaining} excluded custom market item(s) are waiting for room in the market crate. They are preserved and will be returned on the next sale check with available space.");

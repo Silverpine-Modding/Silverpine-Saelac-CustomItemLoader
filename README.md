@@ -25,6 +25,23 @@ keeps the same on-disk format. Other mods can use `SharedArtApi` without CIL.
 CIL's `GlbCacheApi` remains a separate, model-render-cache migration API for
 add-ons; it does not implement or control the shared art library.
 
+## 3.0.10 reliability and performance
+
+- Late equipment-slot providers unblock their own items independently. Loading
+  a save no longer reassigns native or other mods' equipment to different slots.
+- Pack renames preserve cached views without writing aliases while you type.
+  Interrupted cache copies can be retried. Unknown pack-level add-on fields
+  survive an editor save.
+- Art indexing refreshes the catalog at completion. Clone search, template
+  lookup and market reconciliation avoid repeated full-list scans.
+- Directional renders reuse a model digest within a batch. Failed imports
+  release the render queue. PNG and cache-only inventory displays use static
+  art, and custom clones apply their own placement transform once.
+- Invalid numeric input blocks the current save. Switching selections cancels
+  pending item removal. New items receive distinct default names and IDs.
+
+No new pack fields, cache format, API version or dependency changes are required.
+
 ## 3.0.9 shared-art deletion
 
 Each shared-library card now has **Delete from library**, with an explicit
@@ -318,7 +335,7 @@ session retains ownership. Pack edits do not hot-replace registered templates.
 
 ## API for crafting frameworks and other mods
 
-Custom Item Loader 3.0.9 exposes a public API in:
+Custom Item Loader 3.0.10 exposes a public API in:
 
 ```csharp
 using SilverpineMods.CustomItemLoader;

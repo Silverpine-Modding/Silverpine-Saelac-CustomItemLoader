@@ -52,7 +52,7 @@ internal static class GeneratedFurnitureFactory
             usesModel: !string.IsNullOrWhiteSpace(definition.model));
 
         string prefabName = AssetFiles.FurnitureName(packId, itemId);
-        if (ByPrefabName.ContainsKey(prefabName))
+        if (ByPrefabName.ContainsKey(prefabName) || BySpriteKey.ContainsKey(item.spriteName))
             throw new InvalidOperationException(
                 $"Generated furniture prefab '{prefabName}' is duplicated.");
 
@@ -70,23 +70,15 @@ internal static class GeneratedFurnitureFactory
             sourceRotations,
             definition.placementScale,
             definition.placementOffsets);
-        GameObject template = CreateTemplate(
-            prefabName,
-            item,
-            placedSprite,
-            placedRotations,
-            settings,
-            light);
-        SerializablePrefabRegistration registration =
-            SerializablePrefabs.Register(
-                Plugin.PluginGuid,
-                prefabName,
-                template);
+        GameObject template = new(prefabName);
+        SerializablePrefabRegistration? registration = null;
         string legacyName = PrefabPrefix + packId + "__" + itemId;
         ModRegistration? alias = null;
         bool ownsLegacyName = false;
         try
         {
+            CreateTemplate(template, item, placedSprite, placedRotations, settings);
+            registration = SerializablePrefabs.Register(Plugin.PluginGuid, prefabName, template);
             ItemComponent_Pickupable component = new(template);
             item.AddItemComponent(component);
 
@@ -118,7 +110,8 @@ internal static class GeneratedFurnitureFactory
             if (ownsLegacyName) LegacyPrefabNames.Remove(legacyName);
             ByPrefabName.Remove(prefabName);
             BySpriteKey.Remove(item.spriteName);
-            registration.Unregister(destroyTemplate: true);
+            if (registration != null) registration.Unregister(destroyTemplate: true);
+            else if (template != null) UnityEngine.Object.Destroy(template);
             throw;
         }
     }
@@ -264,15 +257,13 @@ internal static class GeneratedFurnitureFactory
             gameObject.SetActive(true);
     }
 
-    private static GameObject CreateTemplate(
-        string prefabName,
+    private static void CreateTemplate(
+        GameObject template,
         Item item,
         Sprite sprite,
         Sprite[] rotationSprites,
-        FurnitureDefinition settings,
-        LightDefinition? light)
+        FurnitureDefinition settings)
     {
-        GameObject template = new(prefabName);
         template.SetActive(false);
         template.hideFlags = HideFlags.HideAndDontSave;
         UnityEngine.Object.DontDestroyOnLoad(template);
@@ -317,8 +308,6 @@ internal static class GeneratedFurnitureFactory
         // configured adapter is disabled. This avoids changing the prefab's
         // serialized component layout when a pack toggles its light.
         template.AddComponent<LightAttacher>();
-
-        return template;
     }
 
     private static void ConfigureAdapters(
@@ -446,15 +435,18 @@ internal static class GeneratedFurnitureFactory
         out GeneratedFurnitureRecord record)
     {
         record = null!;
-        if (gameObject == null)
+        if (ByPrefabName.Count == 0 || gameObject == null)
             return false;
 
-        string prefabName = SerializationManager.GetPrefabName(gameObject);
-        return prefabName.StartsWith(
-                   PrefabPrefix,
-                   StringComparison.OrdinalIgnoreCase) &&
-               ByPrefabName.TryGetValue(prefabName, out record!);
+        // Match Silverpine's name before the first space or '(' without Split
+        // allocations for every non-custom pickup in the world.
+        string name = gameObject.name;
+        if (!name.StartsWith(PrefabPrefix, StringComparison.OrdinalIgnoreCase)) return false;
+        int end = name.IndexOfAny(PrefabDelimiters);
+        return ByPrefabName.TryGetValue(end < 0 ? name : name.Substring(0, end), out record!);
     }
+
+    private static readonly char[] PrefabDelimiters = { ' ', '(' };
 
 }
 

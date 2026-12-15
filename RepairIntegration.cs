@@ -28,6 +28,7 @@ internal static class CustomRepairMaterialSelectionPatch
         for (int index = 1; index < __result.Count; index++)
         {
             ItemSelectionFieldInfo field = __result[index];
+            if (field?.predicate == null) continue;
             Predicate<Item> originalPredicate = field.predicate;
             field.predicate = item =>
                 item != null &&

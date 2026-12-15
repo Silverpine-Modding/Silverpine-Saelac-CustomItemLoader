@@ -37,7 +37,12 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
     private static CustomItemEditorUI? instance;
 
     private readonly List<PackDocument> documents = new();
+    private readonly ItemCatalog templates = new();
     private readonly Dictionary<string, string> numberText = new();
+    private readonly HashSet<string> invalidNumbers = new();
+    private IReadOnlyList<CustomAttributeModifierField>? knownFields;
+    private CustomAttributeItemKind knownKinds;
+    private CustomAttributeModifierField[] availableFields = Array.Empty<CustomAttributeModifierField>();
     private readonly List<UnityEngine.Object> previewObjects = new();
     private readonly List<UnityEngine.Object> placementPreviewObjects = new();
     private readonly Sprite?[] furnitureRotationPreviews = new Sprite?[4];
@@ -54,6 +59,9 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
     private string placementPreviewNote = "";
     private string status = "";
     private string cloneSearch = "";
+    private string[] cloneNames = Array.Empty<string>(), cloneMatches = Array.Empty<string>();
+    private int cloneCount = -1;
+    private string? matchedSearch, matchedName;
     private bool open;
     private bool generatingPreview;
     private int previewGeneration;
@@ -97,6 +105,9 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         session.EscapeHandler = instance.HandleEscapeRequest;
         instance.open = true;
         instance.closeConfirmation = false;
+        instance.packPickerOpen = false;
+        instance.removeConfirmation = false;
+        instance.CloseArtLibrary();
         instance.grassTerrainSprite = null;
         instance.grassTerrainLookupAttempted = false;
         instance.RefreshDocuments();
@@ -170,6 +181,8 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 DrawPersistentPreview();
             }
             GUILayout.EndHorizontal();
+            if (invalidNumbers.Count != 0)
+                GUILayout.Label("Invalid numeric input: " + invalidNumbers.First() + ". Correct it before saving.");
             if (!string.IsNullOrWhiteSpace(status))
             {
                 GUILayout.Space(10);
@@ -227,10 +240,11 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             DrawText("Item ID", item.id ?? "", value => item.id = value);
             DrawText("Display name", item.name ?? "", value => item.name = value);
             BeginField("Description");
-            item.description = DrawWrappedTextInput(
+            string description = DrawWrappedTextInput(
                 item.description ?? "",
                 allowLineBreaks: true,
                 minimumHeight: 70f);
+            if (description != (item.description ?? "")) item.description = description;
             EndField();
         }
 
@@ -263,6 +277,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                     value =>
                     {
                         item.placement = value;
+                        ResetNumbers();
                         if (value.Equals(
                                 nameof(PlacementMode.ClonedPrefab),
                                 StringComparison.OrdinalIgnoreCase))
@@ -275,7 +290,8 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                             StringComparison.OrdinalIgnoreCase)
                             ? item.furniture ?? new FurnitureDefinition()
                             : null;
-                        RefreshPlacementPreview();
+                        furniturePreviewRotation = 0;
+                        RefreshPreview();
                     });
                     DrawHelp(IsClonedPrefabPlacement(item)
                         ? "Keeps the clone's original prefab, mechanics, and appearance."
@@ -823,12 +839,13 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             item.componentOverrides = null;
     }
 
-    private static bool DrawOverrideToggle(string label, bool current)
+    private bool DrawOverrideToggle(string label, bool current)
     {
         bool next = GUILayout.Toggle(
             current,
             (current ? "✓  " : "") + label,
             GUI.skin.button);
+        if (next != current) ResetNumbers();
         return next;
     }
 
@@ -856,6 +873,11 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                     : "The selected clone is not compatible. Existing modifier " +
                       "values are preserved, but saving requires an equipable " +
                       "armor, clothing, or weapon clone.");
+            if (item.attributeModifiers != null && GUILayout.Button("Clear incompatible modifiers"))
+            {
+                item.attributeModifiers = null;
+                ResetNumbers();
+            }
             return;
         }
 
@@ -867,7 +889,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         else if (!enabled && item.attributeModifiers != null)
         {
             item.attributeModifiers = null;
-            numberText.Clear();
+            ResetNumbers();
         }
 
         AttributeModifiersDefinition? values = item.attributeModifiers;
@@ -911,10 +933,14 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 values.frostArmor,
                 value => values.frostArmor = value));
 
-        IReadOnlyList<CustomAttributeModifierField> extensionFields =
-            CustomAttributeModifierApi.GetExtensionFields()
-                .Where(field => field.Supports(itemKinds))
-                .ToArray();
+        var allFields = CustomAttributeModifierApi.GetExtensionFields();
+        if (!ReferenceEquals(knownFields, allFields) || knownKinds != itemKinds)
+        {
+            knownKinds = itemKinds;
+            knownFields = allFields;
+            availableFields = allFields.Where(field => field.Supports(itemKinds)).ToArray();
+        }
+        IReadOnlyList<CustomAttributeModifierField> extensionFields = availableFields;
         if (extensionFields.Count == 0)
         {
             GUILayout.Label(
@@ -960,7 +986,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         DrawFloat(
             field.DisplayName,
             "attributes.extension." + field.Id,
-            values.GetExtensionValue(field.Id),
+            values.GetExtensionValue(field),
             value => values.SetExtensionValue(field.Id, value));
     }
 
@@ -977,15 +1003,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         EndField();
     }
 
-    private static Item? GetCloneTemplate(ItemDefinition item)
-    {
-        if (string.IsNullOrWhiteSpace(item.clone))
-            return null;
-        return ItemLibrary.Items.FirstOrDefault(candidate =>
-            candidate.name.Equals(
-                item.clone,
-                StringComparison.OrdinalIgnoreCase));
-    }
+    private Item? GetCloneTemplate(ItemDefinition item) => templates.Find(item.clone);
 
     private void DrawCloneChoice(ItemDefinition item)
     {
@@ -998,14 +1016,18 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 : item.clone!,
             GetActionButtonReservation(cloneAction, 105) + GetActionButtonReservation("Clear", 70));
         if (DrawActionButton(cloneAction, 105))
+        {
+            cloneCount = -1;
+            templates.Invalidate();
             clonePickerExpanded = !clonePickerExpanded;
+        }
         GUI.enabled = !string.IsNullOrWhiteSpace(item.clone);
         if (DrawActionButton("Clear", 70))
         {
             item.clone = null;
             item.componentOverrides = null;
             item.attributeModifiers = null;
-            numberText.Clear();
+            ResetNumbers();
             clonePickerExpanded = false;
             RefreshPreview();
         }
@@ -1031,21 +1053,25 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         GUILayout.EndHorizontal();
         EndField();
 
-        string[] matches = ItemLibrary.Items
-            .Select(value => value.name)
-            .Where(value =>
-                !string.Equals(
-                    value,
-                    item.name,
-                    StringComparison.OrdinalIgnoreCase) &&
+        if (cloneCount != ItemLibrary.Items.Count)
+        {
+            cloneNames = ItemLibrary.Items.Where(value => !string.IsNullOrWhiteSpace(value?.name))
+                .Select(value => value.name).Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(value => value, StringComparer.OrdinalIgnoreCase).ToArray();
+            cloneCount = ItemLibrary.Items.Count;
+            matchedSearch = null;
+        }
+        if (matchedSearch != cloneSearch || matchedName != item.name)
+        {
+            cloneScroll = Vector2.zero;
+            matchedSearch = cloneSearch;
+            matchedName = item.name;
+            cloneMatches = cloneNames.Where(value =>
+                !string.Equals(value, item.name, StringComparison.OrdinalIgnoreCase) &&
                 (string.IsNullOrWhiteSpace(cloneSearch) ||
-                 value.IndexOf(
-                     cloneSearch,
-                     StringComparison.OrdinalIgnoreCase) >= 0))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
-            .Take(80)
-            .ToArray();
+                 value.IndexOf(cloneSearch, StringComparison.OrdinalIgnoreCase) >= 0)).Take(80).ToArray();
+        }
+        string[] matches = cloneMatches;
 
         cloneScroll = GUILayout.BeginScrollView(
             cloneScroll,
@@ -1069,7 +1095,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                     item.clone = match;
                     item.componentOverrides = null;
                     item.attributeModifiers = null;
-                    numberText.Clear();
+                    ResetNumbers();
                 }
                 RefreshPreview();
                 clonePickerExpanded = false;
@@ -1152,7 +1178,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         }
     }
 
-    private static string GetInheritedSlotLabel(ItemDefinition item)
+    private string GetInheritedSlotLabel(ItemDefinition item)
     {
         Item? source = GetCloneTemplate(item);
         if (source == null)
@@ -1179,6 +1205,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         if (next != mode)
         {
             if (next == 3) { OpenArtLibrary(); GUIUtility.ExitGUI(); return; }
+            ResetNumbers();
             item.artAssetId = null;
             item.artOriginalName = null;
             item.cachedArtRotations = null;
@@ -1241,7 +1268,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         }
         else
         {
-            item.icon ??= new IconDefinition();
+            var icon = item.icon ?? new IconDefinition();
             DrawAssetPath(
                 "GLB model",
                 item.model ?? "",
@@ -1252,16 +1279,14 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 GUILayout.Label(item.artOriginalName, editorMuted!);
             BeginField("Rotation X / Y / Z");
             GUILayout.BeginHorizontal();
-            item.icon.rotation ??= new[] { 20f, 135f, 0f };
-            if (item.icon.rotation.Length != 3)
-                item.icon.rotation = new[] { 20f, 135f, 0f };
+            float[] rotation = icon.rotation is { Length: 3 } ? icon.rotation : new[] { 20f, 135f, 0f };
             for (int axis = 0; axis < 3; axis++)
             {
                 int captured = axis;
                 DrawFloatInline(
                     "icon.rotation." + axis,
-                    item.icon.rotation[axis],
-                    value => item.icon.rotation[captured] = value);
+                    rotation[axis],
+                    value => { item.icon = icon; icon.rotation = rotation; rotation[captured] = value; });
                 if (axis < 2) GUILayout.Space(12);
             }
             GUILayout.EndHorizontal();
@@ -1270,13 +1295,13 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 () => DrawFloat(
                     "Zoom",
                     "icon.zoom",
-                    item.icon.zoom,
-                    value => item.icon.zoom = value),
+                    icon.zoom,
+                    value => { item.icon = icon; icon.zoom = value; }),
                 () => DrawInt(
                     "Resolution",
                     "icon.resolution",
-                    item.icon.resolution,
-                    value => item.icon.resolution = value));
+                    icon.resolution,
+                    value => { item.icon = icon; icon.resolution = value; }));
             DrawHelp(
                 "GLBs are imported into BepInEx/shared/ArtLibrary/models/ " +
                 "as shared authoring sources with readable names plus a short " +
@@ -1402,7 +1427,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
 
         foreach (Sprite candidate in Resources.FindObjectsOfTypeAll<Sprite>())
         {
-            if (!candidate.name.Equals(
+            if (candidate == null || !candidate.name.Equals(
                     "grass",
                     StringComparison.OrdinalIgnoreCase))
                 continue;
@@ -1472,7 +1497,10 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         bool next = GUILayout.Toggle(current, "Always-on lantern light");
         GUI.enabled = true;
         if (next != current)
+        {
+            ResetNumbers();
             item.light = next ? new LightDefinition() : null;
+        }
 
         if (item.light == null || !item.light.enabled)
         {
@@ -1531,6 +1559,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 value =>
                 {
                     furniture.turnable = value;
+                    ResetNumbers();
                     if (value && item.cachedArtRotations != null)
                         furniture.rotationSprites = JsonConvert.DeserializeObject<FurnitureRotationSpritesDefinition>(
                             JsonConvert.SerializeObject(item.cachedArtRotations));
@@ -1662,17 +1691,19 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         Action<int> assign)
     {
         BeginField(label);
-        string text = NumberText(
-            key,
-            value.ToString(CultureInfo.InvariantCulture));
+        if (!numberText.TryGetValue(key, out string text))
+            numberText[key] = text = value.ToString(CultureInfo.InvariantCulture);
         string next = GUILayout.TextField(text, GUILayout.MinWidth(80), GUILayout.MinHeight(EditorFormLayout.ControlHeight));
-        numberText[key] = next;
-        if (int.TryParse(
-                next,
-                NumberStyles.Integer,
-                CultureInfo.InvariantCulture,
-                out int parsed) && parsed != value)
-            assign(parsed);
+        if (text != next)
+        {
+            numberText[key] = next;
+            if (int.TryParse(next, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            {
+                invalidNumbers.Remove(key);
+                if (parsed != value) assign(parsed);
+            }
+            else invalidNumbers.Add(key);
+        }
         EndField();
     }
 
@@ -1692,27 +1723,24 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         float value,
         Action<float> assign)
     {
-        string text = NumberText(
-            key,
-            value.ToString("R", CultureInfo.InvariantCulture));
+        if (!numberText.TryGetValue(key, out string text))
+            numberText[key] = text = value.ToString("R", CultureInfo.InvariantCulture);
         string next = GUILayout.TextField(text, GUILayout.MinWidth(80), GUILayout.MinHeight(EditorFormLayout.ControlHeight));
+        if (text == next) return;
         numberText[key] = next;
-        if (float.TryParse(
-                next,
-                NumberStyles.Float,
-                CultureInfo.InvariantCulture,
-                out float parsed) && VisualRules.Changed(value, parsed))
-            assign(parsed);
+        if (float.TryParse(next, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) &&
+            !float.IsNaN(parsed) && !float.IsInfinity(parsed))
+        {
+            invalidNumbers.Remove(key);
+            if (VisualRules.Changed(value, parsed)) assign(parsed);
+        }
+        else invalidNumbers.Add(key);
     }
 
-    private string NumberText(string key, string fallback)
+    private void ResetNumbers()
     {
-        if (!numberText.TryGetValue(key, out string value))
-        {
-            value = fallback;
-            numberText.Add(key, value);
-        }
-        return value;
+        numberText.Clear();
+        invalidNumbers.Clear();
     }
 
     private string DrawWrappedTextInput(
@@ -1879,7 +1907,15 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         if (document == null)
             return;
         document.Pack.items ??= new List<ItemDefinition?>();
-        document.Pack.items.Add(NewItem());
+        ItemDefinition added = NewItem();
+        for (int suffix = 2; document.Pack.items.Any(i =>
+                 string.Equals(i?.id, added.id, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(i?.name, added.name, StringComparison.OrdinalIgnoreCase)); suffix++)
+        {
+            added.id = "new_item_" + suffix;
+            added.name = "New Item " + suffix;
+        }
+        document.Pack.items.Add(added);
         selectedItem = document.Pack.items.Count - 1;
         SelectionChanged();
     }
@@ -1909,11 +1945,11 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             {
                 string folder = GetPackFolder();
                 if (!File.Exists(ItemPackLoader.ResolveModelSourcePath(folder, copy.model!, false)))
-                    ValidateDistributionCaches(CurrentItem!);
+                    ValidateDistributionCaches(CurrentItem!, folder);
                 foreach (string variant in new[] { "", "__furniture_front", "__furniture_right", "__furniture_back", "__furniture_left" })
                     AssetFiles.CopyCache(
-                        ItemPackLoader.FindReadableGlbCachePath(folder, document.Pack.packId!, sourceId, variant),
-                        ItemPackLoader.GetGlbCachePath(folder, document.Pack.packId!, copy.id, variant));
+                        ItemPackLoader.FindReadableGlbCachePath(folder, CachePackId, sourceId, variant),
+                        ItemPackLoader.GetGlbCachePath(folder, CachePackId, copy.id, variant));
             }
             document.Pack.items.Add(copy);
             selectedItem = document.Pack.items.Count - 1;
@@ -1943,13 +1979,10 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
 
     private void RefreshDocuments()
     {
+        templates.Invalidate();
         string previous = document?.Path ?? "";
         documents.Clear();
-        foreach (string path in Directory.GetFiles(
-                     Plugin.DefinitionDirectory,
-                     "*.json",
-                     SearchOption.AllDirectories)
-                 .OrderBy(value => value, StringComparer.OrdinalIgnoreCase))
+        foreach (string path in PackFileStore.FindPacks(Plugin.DefinitionDirectory, message => Plugin.Log.LogWarning(message)))
         {
             try
             {
@@ -2003,7 +2036,9 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
     private void SelectionChanged()
     {
         CancelOffsetDrag();
-        numberText.Clear();
+        removeConfirmation = false;
+        if (assetLibraryOpen) CloseArtLibrary();
+        ResetNumbers();
         furniturePreviewRotation = 0;
         cloneSearch = "";
         cloneScroll = Vector2.zero;
@@ -2019,6 +2054,12 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
 
         try
         {
+            if (invalidNumbers.Count != 0)
+                throw new InvalidDataException("Correct the numeric field: " + invalidNumbers.First());
+            if ((document.SourceText == null || !string.Equals(CachePackId, document.Pack.packId, StringComparison.OrdinalIgnoreCase)) &&
+                documents.Any(p => p != document &&
+                    string.Equals(p.Pack.packId, document.Pack.packId, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("Another open pack already uses this pack ID.");
             // Check destination ownership before validation creates any caches.
             document.Workspace.Destination(Plugin.DefinitionDirectory, document.Path,
                 document.Pack.packId ?? "", document.SourceText);
@@ -2026,7 +2067,8 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 string.IsNullOrWhiteSpace(document.Path)
                     ? "new pack"
                     : document.Path);
-            GetPackFolder(); // Pin draft artwork and preserve its cache namespace before validating assets.
+            string workspaceFolder = GetPackFolder();
+            templates.Invalidate();
             var names = new HashSet<string>(
                 StringComparer.OrdinalIgnoreCase);
             var ids = new HashSet<string>(
@@ -2037,10 +2079,11 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                     throw new InvalidDataException(
                         "The pack contains a null item.");
                 item.Validate();
-                if (item.useCloneVisuals && GetCloneTemplate(item) == null)
+                if (!string.IsNullOrWhiteSpace(item.clone) && GetCloneTemplate(item) == null &&
+                    (!names.Contains(item.clone!) || item.useCloneVisuals))
                     throw new InvalidDataException(
-                        $"Item '{item.id}' uses clone visuals but its clone " +
-                        "is not available in the item library.");
+                        $"Item '{item.id}' references unavailable clone '{item.clone}'. " +
+                        "Register the source first or select a different clone.");
                 if (item.componentOverrides != null)
                 {
                     Item? source = GetCloneTemplate(item);
@@ -2104,7 +2147,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 if (!ids.Add(item.id!))
                     throw new InvalidDataException(
                         $"Duplicate item ID '{item.id}'.");
-                ValidateAsset(item);
+                ValidateAsset(item, workspaceFolder);
             }
 
             string json = JsonConvert.SerializeObject(
@@ -2115,15 +2158,17 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                     NullValueHandling = NullValueHandling.Ignore
                 });
             string oldFolder = document.Workspace.Folder;
+            string oldPath = document.Path;
             ++previewGeneration; // Pending renders must not publish into the old folder.
             document.Path = document.Workspace.Save(Plugin.DefinitionDirectory, document.Path,
                 document.Pack.packId ?? "", document.SourceText,
                 destination => PackFileStore.Save(destination, json, document.SourceText));
             document.SourceText = json;
+            CustomItemApi.SourceSaved(oldPath, document.Path);
             document.SavedSnapshot = JsonConvert.SerializeObject(document.Pack);
             string saved = Path.GetFileName(document.Path);
             // Keep other documents (and their unsaved edits) in memory.
-            numberText.Clear();
+            ResetNumbers();
             status =
                 $"Saved {saved}. " +
                 (string.Equals(oldFolder, document.Workspace.Folder, StringComparison.Ordinal) ? "" :
@@ -2141,12 +2186,12 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         }
     }
 
-    private static void ValidateFurniturePickupableInvariant(
+    private void ValidateFurniturePickupableInvariant(
         ItemDefinition item)
     {
-        if (!item.category?.Equals(
+        if (!string.Equals(item.category,
                 nameof(ItemCategory.Furniture),
-                StringComparison.OrdinalIgnoreCase) == true)
+                StringComparison.OrdinalIgnoreCase))
             return;
 
         if (item.placement?.Equals(
@@ -2189,7 +2234,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 : "Pack disabled. Restart Silverpine to remove it from registration.";
     }
 
-    private void ValidateAsset(ItemDefinition item)
+    private void ValidateAsset(ItemDefinition item, string folder)
     {
         if (!item.useCloneVisuals)
         {
@@ -2199,10 +2244,10 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             bool usesModel = !string.IsNullOrWhiteSpace(item.model);
             string path = usesModel
                 ? ItemPackLoader.ResolveModelSourcePath(
-                    GetPackFolder(),
+                    folder,
                     relative,
                     requireExists: false)
-                : ResolveAsset(GetPackFolder(), relative);
+                : ResolveAsset(folder, relative);
             if (!string.IsNullOrWhiteSpace(item.image) &&
                 !HasExtension(path, ".png", ".jpg", ".jpeg"))
                 throw new InvalidDataException(
@@ -2212,7 +2257,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 throw new InvalidDataException(
                     $"Item '{item.id}' model must be a GLB.");
             if (usesModel && !File.Exists(path))
-                ValidateDistributionCaches(item);
+                ValidateDistributionCaches(item, folder);
         }
         if (item.UsesImageVisuals &&
             item.furniture?.turnable == true &&
@@ -2224,7 +2269,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 if (string.IsNullOrWhiteSpace(directional))
                     continue;
                 string directionalPath = ResolveAsset(
-                    GetPackFolder(),
+                    folder,
                     directional!);
                 if (!HasExtension(
                         directionalPath,
@@ -2238,15 +2283,14 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             }
     }
 
-    private void ValidateDistributionCaches(ItemDefinition item)
+    private void ValidateDistributionCaches(ItemDefinition item, string folder)
     {
-        string packId = document?.Pack.packId ?? "";
+        string packId = CachePackId;
         if (string.IsNullOrWhiteSpace(packId) ||
             string.IsNullOrWhiteSpace(item.id))
             throw new InvalidDataException(
                 "A cache-only GLB item requires valid pack and item IDs.");
 
-        string folder = GetPackFolder();
         string mainCache = ItemPackLoader.FindReadableGlbCachePath(
             folder,
             packId,
@@ -2408,7 +2452,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             }
             else if (!string.IsNullOrWhiteSpace(item.model))
             {
-                string packId = document?.Pack.packId ?? "";
+                string packId = CachePackId;
                 string cache = ItemPackLoader.FindReadableGlbCachePath(
                     GetPackFolder(),
                     packId,
@@ -2456,6 +2500,11 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         }
 
         if (generatingPreview) return;
+        if (invalidNumbers.Count != 0)
+        {
+            status = "Correct the numeric field before rendering: " + invalidNumbers.First();
+            return;
+        }
         int generation = ++previewGeneration;
         PackDocument? sourceDocument = document;
         string sourceJson;
@@ -2465,6 +2514,8 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         {
             sourceJson = JsonConvert.SerializeObject(item);
             snapshot = JsonConvert.DeserializeObject<ItemDefinition>(sourceJson)!;
+            snapshot.icon?.Validate();
+            snapshot.furniture?.glbRotations?.Validate();
             packFolder = GetPackFolder();
         }
         catch (Exception exception)
@@ -2473,6 +2524,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             return;
         }
         string packId = document?.Pack.packId ?? "";
+        string cachePackId = CachePackId;
         string? documentPath = document?.Path;
         var identity = new PreviewIdentity(sourceDocument, item, packId, documentPath, sourceJson, generation);
         bool IsCurrent() => open && identity.Matches(document, CurrentItem,
@@ -2485,6 +2537,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         status = "Rendering GLB preview…";
         var renderedSprites = new List<Sprite>();
         var pendingCaches = new List<PendingGlb>();
+        var hashes = new ModelHashes();
         bool transferred = false;
         try
         {
@@ -2498,8 +2551,8 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                 throw new InvalidDataException(
                     "Save valid pack and item IDs before rendering caches.");
             pendingCaches.Add(ItemPackLoader.CreatePendingGlb(
-                packFolder, packId, snapshot.id!, modelPath, primarySettings,
-                "custom_item_editor_preview"));
+                packFolder, cachePackId, snapshot.id!, modelPath, primarySettings,
+                "custom_item_editor_preview", hashes: hashes));
             Sprite rendered = await GlbThumbnailRenderer.RenderAsync(
                 modelPath,
                 primarySettings,
@@ -2522,10 +2575,10 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
                         FurnitureRotationNames[rotationIndex]
                             .ToLowerInvariant();
                     pendingCaches.Add(ItemPackLoader.CreatePendingGlb(
-                        packFolder, packId, snapshot.id!, modelPath, settings,
+                        packFolder, cachePackId, snapshot.id!, modelPath, settings,
                         "custom_item_editor_preview_" + rotationName,
                         "__furniture_" + rotationName, updatesMainSprite: false,
-                        furnitureRotationIndex: rotationIndex));
+                        furnitureRotationIndex: rotationIndex, hashes: hashes));
                     Sprite directional =
                         await GlbThumbnailRenderer.RenderAsync(
                             modelPath,
@@ -2538,9 +2591,17 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             CheckCurrent();
             // Publish only after every asynchronous render has completed for
             // the same immutable settings, item and pack identity.
+            var source = pendingCaches[0].Source;
+            if (source == null || !source.IsCurrent() || pendingCaches.Any(p => p.Source != source))
+                throw new IOException("The source model changed during rendering. Render again.");
+            var pngs = new List<byte[]>(renderedSprites.Count);
             for (int index = 0; index < renderedSprites.Count; index++)
-                ItemPackLoader.WriteCachedSprite(pendingCaches[index], renderedSprites[index]);
-            try { PublishItemArt(snapshot, packFolder, packId); }
+                pngs.Add(ItemPackLoader.WriteCachedSprite(pendingCaches[index], renderedSprites[index]));
+            try
+            {
+                SharedArtLibrary.Publish(snapshot.artOriginalName ?? SharedArtLibrary.OriginalModelName(modelPath),
+                    Path.GetFileName(snapshot.model!), pngs, source.Hex);
+            }
             catch (Exception error) { Plugin.Log.LogWarning("Rendered pack cache is ready, but shared art publishing failed: " + error.Message); }
             ClearPreview(invalidateRender: false);
             preview = rendered;
@@ -2614,7 +2675,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             item.furniture?.turnable != true)
             return;
         string folder = GetPackFolder();
-        string packId = document?.Pack.packId ?? "";
+        string packId = CachePackId;
         for (int rotationIndex = 1; rotationIndex < 4; rotationIndex++)
         {
             string rotationName =
@@ -2652,12 +2713,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         if (definition == null || preview == null)
             return;
 
-        Item? clone = string.IsNullOrWhiteSpace(definition.clone)
-            ? null
-            : ItemLibrary.Items.FirstOrDefault(item =>
-                item.name.Equals(
-                    definition.clone,
-                    StringComparison.OrdinalIgnoreCase));
+        Item? clone = GetCloneTemplate(definition);
         bool clonedPrefab = definition.placement?.Equals(
             nameof(PlacementMode.ClonedPrefab),
             StringComparison.OrdinalIgnoreCase) == true;
@@ -2694,7 +2750,10 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             return;
         }
 
-        if (definition.useCloneVisuals && clone != null && SpinningItemManager.Instance != null &&
+        if (definition.useCloneVisuals && Plugin.TryGetInheritedVisualSource(clone, out Item original))
+            clone = original;
+        if (definition.useCloneVisuals && clone != null && !CustomItemSafety.IsCustom(clone) &&
+            SpinningItemManager.Instance != null &&
             SpinningItemManager.Instance.Has3DModel(clone))
         {
             Sprite native = SpinningItemManager.Instance.GetPreview(clone, fortyFiveView: true, orthographic: true);
@@ -2722,6 +2781,12 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
             return;
         }
 
+        if (!preview.texture.isReadable)
+        {
+            placementPreview = CreatePlacementScalePreview(preview, placementScale);
+            placementPreviewNote = "WorldItem keeps this non-readable texture at its original size.";
+            return;
+        }
         Texture2D placedTexture = FantResize.DownsampleImage(
             preview.texture,
             2.0,
@@ -2781,6 +2846,8 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         placementPreviewObjects.Clear();
     }
 
+    private string CachePackId => document?.Workspace.CacheId(document.Pack.packId ?? "") ?? "";
+
     private string GetPackFolder()
     {
         if (document == null)
@@ -2809,30 +2876,11 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         return path;
     }
 
-    private static string MakeRelativePath(string folder, string path)
-    {
-        Uri root = new(
-            Path.GetFullPath(folder).TrimEnd(
-                Path.DirectorySeparatorChar,
-                Path.AltDirectorySeparatorChar) +
-            Path.DirectorySeparatorChar);
-        Uri target = new(Path.GetFullPath(path));
-        return Uri.UnescapeDataString(
-            root.MakeRelativeUri(target).ToString());
-    }
-
     private static bool HasExtension(
         string path,
         params string[] extensions) =>
         extensions.Any(extension =>
             path.EndsWith(extension, StringComparison.OrdinalIgnoreCase));
-
-    private static string SafeFileName(string value)
-    {
-        foreach (char invalid in Path.GetInvalidFileNameChars())
-            value = value.Replace(invalid, '_');
-        return value.Replace(':', '_');
-    }
 
     private void Close()
     {
@@ -2851,7 +2899,7 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
         else if (draggedItem != null) CancelOffsetDrag();
         else if (artDeleteConfirmation != null) artDeleteConfirmation = null;
         else if (closeConfirmation) closeConfirmation = false;
-        else if (assetLibraryOpen) assetLibraryOpen = false;
+        else if (assetLibraryOpen) CloseArtLibrary();
         else Close();
         return true;
     }
@@ -2859,7 +2907,8 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
     protected override void OnFrameworkSessionClosed()
     {
         open = false;
-        artDeleteConfirmation = null;
+        StopAllCoroutines();
+        CloseArtLibrary();
         indexingArt = false;
         CancelOffsetDrag();
         if (filePickerOpen && GenericListUI.Instance != null) GenericListUI.Instance.Close();
@@ -2872,14 +2921,14 @@ internal sealed partial class CustomItemEditorUI : ModToolBehaviour
     {
         CancelOffsetDrag();
         closeConfirmation = false;
-        artDeleteConfirmation = null;
+        CloseArtLibrary();
         StopAllCoroutines();
         indexingArt = false;
-        ClearLibraryThumbnails();
         EndFilePickerModal();
         open = false;
         ClearPreview();
-        numberText.Clear();
+        ResetNumbers();
+        templates.Invalidate();
         document = null;
         documents.Clear();
         gameObject.SetActive(false);

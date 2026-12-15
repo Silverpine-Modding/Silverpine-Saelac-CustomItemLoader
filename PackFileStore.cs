@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
@@ -7,6 +8,45 @@ namespace SilverpineMods.CustomItemLoader;
 
 internal static class PackFileStore
 {
+    // Keep registration and the editor in sync. A broken child directory must
+    // not hide unrelated packs, and junctions can lead back into this tree.
+    internal static string[] FindPacks(string root, Action<string> warn)
+    {
+        var pending = new Stack<string>();
+        var files = new List<string>();
+        pending.Push(Path.GetFullPath(root));
+        while (pending.Count != 0)
+        {
+            string folder = pending.Pop();
+            try
+            {
+                if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0)
+                {
+                    warn($"Skipping linked pack directory '{folder}'.");
+                    continue;
+                }
+                foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
+                {
+                    if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        warn($"Skipping linked pack path '{entry.FullName}'.");
+                        continue;
+                    }
+                    if ((entry.Attributes & FileAttributes.Directory) != 0)
+                        pending.Push(entry.FullName);
+                    else if (entry.Extension.Equals(".json", StringComparison.OrdinalIgnoreCase))
+                        files.Add(entry.FullName);
+                }
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+            {
+                warn($"Cannot scan pack directory '{folder}': {error.Message}");
+            }
+        }
+        files.Sort(StringComparer.OrdinalIgnoreCase);
+        return files.ToArray();
+    }
+
     internal static string NewPackPath(string root, string id)
     {
         if (string.IsNullOrWhiteSpace(id) || id == "." || id == ".." ||

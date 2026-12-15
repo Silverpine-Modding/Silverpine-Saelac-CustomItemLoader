@@ -17,6 +17,8 @@ internal sealed class PackWorkspace
         artIdentity = packId;
     }
 
+    internal string CacheId(string packId) => artIdentity ?? packId;
+
     internal string GetFolder(string root, string packId)
     {
         PackFileStore.NewPackPath(root, packId); // Validate IDs before writing anything.
@@ -31,7 +33,6 @@ internal sealed class PackWorkspace
         if (!Directory.Exists(Folder))
             throw new IOException("The pack folder was moved or removed outside the editor. Reload it before editing artwork.");
         artIdentity ??= packId;
-        PackCacheIdentity.Bind(Folder, packId, artIdentity);
         return Folder;
     }
 
@@ -70,9 +71,21 @@ internal sealed class PackWorkspace
         try
         {
             if (moved) MoveFolder(root, targetFolder);
-            write(destination);
+            // Reading a preview or typing an unsaved name must not publish an alias.
+            Action? undo = PackCacheIdentity.Bind(targetFolder, packId, CacheId(packId));
+            try { write(destination); }
+            catch (Exception error)
+            {
+                try { undo?.Invoke(); }
+                catch (Exception rollback)
+                {
+                    throw new IOException("Save failed and the artwork map could not be restored: " +
+                        rollback.Message, error);
+                }
+                throw;
+            }
             Folder = targetFolder;
-            artIdentity ??= packId;
+            artIdentity = packId;
             return destination;
         }
         catch (Exception error)

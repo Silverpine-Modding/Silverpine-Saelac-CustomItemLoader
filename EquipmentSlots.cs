@@ -67,6 +67,7 @@ public static class CustomEquipmentSlotRegistry
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<int, CustomEquipmentSlotInfo> ByValue = new();
     private static readonly List<CustomEquipmentSlotInfo> Ordered = new();
+    private static IReadOnlyList<CustomEquipmentSlotInfo>? snapshot;
 
     /// <summary>
     /// Raised on the registering thread after a new custom slot is committed.
@@ -120,7 +121,7 @@ public static class CustomEquipmentSlotRegistry
         CustomEquipmentSlotInfo registered;
         lock (Sync)
         {
-            if (ById.TryGetValue(normalizedId, out CustomEquipmentSlotInfo existing))
+            if (ById.TryGetValue(normalizedId, out var existing))
             {
                 if (existing.NumericValue == numericValue &&
                     existing.DisplayName.Equals(
@@ -134,7 +135,7 @@ public static class CustomEquipmentSlotRegistry
 
             if (ByValue.TryGetValue(
                     numericValue,
-                    out CustomEquipmentSlotInfo valueOwner))
+                    out var valueOwner))
                 throw new InvalidOperationException(
                     $"Equipment-slot value {numericValue} is already registered " +
                     $"to '{valueOwner.Id}'.");
@@ -155,7 +156,7 @@ public static class CustomEquipmentSlotRegistry
     public static IReadOnlyList<CustomEquipmentSlotInfo> GetSlots()
     {
         lock (Sync)
-            return Ordered.ToArray();
+            return snapshot ??= Array.AsReadOnly(Ordered.ToArray());
     }
 
     /// <summary>Resolves a base or custom slot by its stable ID.</summary>
@@ -209,6 +210,7 @@ public static class CustomEquipmentSlotRegistry
         ById.Add(slot.Id, slot);
         ByValue.Add(slot.NumericValue, slot);
         Ordered.Add(slot);
+        snapshot = null;
     }
 
     private static void RaiseSlotRegistered(CustomEquipmentSlotInfo slot)

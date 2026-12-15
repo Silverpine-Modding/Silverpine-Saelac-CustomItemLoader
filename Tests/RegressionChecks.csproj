@@ -10,6 +10,10 @@
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <Reference Include="Mono.Cecil"><HintPath>..\..\..\BepInEx\core\Mono.Cecil.dll</HintPath></Reference>
     <Compile Include="..\AssetFiles.cs" Link="Production\AssetFiles.cs" />
+    <Compile Include="..\DeferredPacks.cs" Link="Production\DeferredPacks.cs" />
+    <Compile Include="..\ModelHashes.cs" Link="Production\ModelHashes.cs" />
+    <Compile Include="..\ItemCatalog.cs" Link="Production\ItemCatalog.cs" />
+    <Compile Include="..\AttributeModifiers.cs" Link="Production\AttributeModifiers.cs" />
     <Compile Include="..\PackFileStore.cs" Link="Production\PackFileStore.cs" />
     <Compile Include="..\PackWorkspace.cs" Link="Production\PackWorkspace.cs" />
     <Compile Include="..\PackCacheIdentity.cs" Link="Production\PackCacheIdentity.cs" />
@@ -17,6 +21,8 @@
     <Compile Include="..\EditorFormLayout.cs" Link="Production\EditorFormLayout.cs" />
     <Compile Include="..\CustomEnchantmentSafety.cs" Link="Production\CustomEnchantmentSafety.cs" />
     <Compile Include="..\MarketStockRecovery.cs" Link="Production\MarketStockRecovery.cs" />
+    <Compile Include="..\MarketIntegration.cs" Link="Production\MarketIntegration.cs" />
+    <Compile Include="..\EquipmentSlots.cs" Link="Production\EquipmentSlots.cs" />
     <Compile Include="..\PlacementOffsets.cs" Link="Production\PlacementOffsets.cs" />
     <Compile Include="..\SharedArtLibrary.cs" Link="Production\SharedArtLibrary.cs" />
     <Compile Include="..\..\ModdingTools\SharedArtLibrary.cs" Link="Framework\SharedArtLibrary.cs" />

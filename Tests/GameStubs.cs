@@ -5,7 +5,7 @@ using SilverpineMods.AttributeExpansion;
 
 public enum DamageType { Normal, True, Fire, Frost }
 public enum Quality { Normal, Good, Great }
-public enum EquipmentSlotType { NotEquipable, Head, Ring, Neck }
+public enum EquipmentSlotType { NotEquipable, Weapon, Chest, Legs, Ring, Fur, Waist, Neck, Head }
 public sealed class Damagable
 {
     public int MaxHP = 100;
@@ -19,6 +19,7 @@ public class Item
     public EquipmentSlotType Slot = EquipmentSlotType.Ring;
     public List<object> Components = new();
     public EquipmentSlotType GetEquipmentSlotType() => Slot;
+    public string GetFinalDescription() => name;
     public List<T> GetItemComponents<T>() => Components.OfType<T>().ToList();
     public T? GetItemComponent<T>() where T : class => Components.OfType<T>().FirstOrDefault();
     public void OnEquipped()
@@ -42,6 +43,7 @@ public sealed class ItemComponent_Clothing
     private Dictionary<DamageType, int> GetArmorValues() => Configured;
     private int GetArmorQualityMultiplied(int armor) => armor;
 }
+public sealed class ItemComponent_MeleeWeapon { }
 public sealed class ItemComponent_RangedWeapon
 {
     public Item item = null!;
@@ -69,6 +71,24 @@ public sealed class Inventory
     public Item? GetItemByName(string name) => items.FirstOrDefault(i => i.name == name);
 }
 public sealed class WorldInventory { public Inventory inventory = new(); }
+public sealed class Market
+{
+    public List<MarketItem> marketItems = new();
+    private Inventory marketInventory = new();
+    private WorldInventory worldInventory = new();
+    public Inventory Stock => marketInventory;
+    public Inventory Crate => worldInventory.inventory;
+}
+public sealed class MarketItem(string name, float min, float max, float change)
+{
+    public string itemName = name;
+    public float minPrice = min, maxPrice = max, maxChange = change;
+}
+public static class MarketWords
+{
+    public static bool ContainsAnyWordIgnoreCase(this string text, params string[] words) =>
+        words.Any(w => text.Contains(w, StringComparison.OrdinalIgnoreCase));
+}
 public sealed class Resource { public int Max = 100; public void ChangeMax(int change) => Max += change; }
 public sealed class Player
 {
@@ -110,7 +130,12 @@ public sealed class VersionSafeStorage
 }
 namespace UnityEngine
 {
-    public static class Mathf { public static int RoundToInt(float x) => (int)Math.Round(x); }
+    public static class Mathf
+    {
+        public static int RoundToInt(float x) => (int)Math.Round(x);
+        public static int Clamp(int value, int min, int max) => Math.Clamp(value, min, max);
+        public static bool Approximately(float x, float y) => Math.Abs(x - y) < 1e-6f;
+    }
     public class Object
     {
         public bool Destroyed;
@@ -166,6 +191,7 @@ namespace HarmonyLib
     // The bundled Harmony targets Unity Mono and cannot run under .NET 9.
     [AttributeUsage(AttributeTargets.Class)]
     public sealed class HarmonyPatch : Attribute { public HarmonyPatch(Type type, string method) { } }
+    public sealed class HarmonyPostfix : Attribute { }
     public static class AccessTools
     {
         public static System.Reflection.MethodInfo Method(Type type, string name) =>
@@ -212,8 +238,6 @@ namespace Silverpine.ModdingTools
 }
 namespace SilverpineMods.CustomItemLoader
 {
-    internal sealed class AttributeModifiersDefinition
-    { public int maxHealth, maxEnergy, carryCapacity, normalArmor, fireArmor, frostArmor; }
     internal static class Plugin
     {
         public const string PluginGuid = "regression.tests";
@@ -222,7 +246,13 @@ namespace SilverpineMods.CustomItemLoader
         public static Action ResolveVisuals = () => { };
         internal static void ResolveAvailableInheritedVisuals() => ResolveVisuals();
     }
-    public sealed class CustomItemInfo { public Item Template = new(); }
+    public enum CustomItemMarketBehavior { Automatic, Include, Exclude }
+    public sealed class CustomItemInfo
+    {
+        public Item Template = new();
+        public string DisplayName => Template.name;
+        public CustomItemMarketBehavior MarketBehavior;
+    }
     public static partial class CustomItemApi
     {
         private static readonly object Sync = new();

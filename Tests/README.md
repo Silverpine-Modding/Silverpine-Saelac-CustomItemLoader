@@ -3,8 +3,30 @@
 Run from the game directory with the .NET 9 SDK or newer:
 
 ```powershell
+dotnet build 'Plugin Development\CustomItemLoader\CustomItemLoader.csproj' -c Release -p:DebugType=None -p:DebugSymbols=false
 dotnet run --project 'Plugin Development\CustomItemLoader\Tests\RegressionChecks.csproj' -c Release -- (Get-Location).Path
 ```
+
+Build the Release DLL first: the binary checks inspect that output, not the copy
+installed in BepInEx. The game-directory argument enables installed-game checks.
+The harness requires the .NET 9 runtime even when using a newer SDK.
+
+The 3.0.10 audit covers all production C# files, including the public API,
+editor, startup, rendering, cache and pack handling, furniture, equipment,
+attributes, repairs and markets. Tests now enumerate the compiled Harmony
+patch classes and compare target methods and injected parameters with the
+installed game. The harness links the actual modifier definitions, market
+integration, slot catalog, model hashing, item lookup and deferred-slot queue.
+It exercises missing equipment, slot swaps, non-CIL occupants, mixed-case
+fields, cache-copy recovery, renamed workspaces and late providers.
+
+Additional live checks: switch rapidly between a native model, a PNG, a
+cache-only item and a live GLB in inventory. Check transparent margins, spin
+and cleanup. Interrupt one GLB render and verify the next render succeeds.
+Index a large art catalog while filtering and paging; verify that the catalog
+refreshes on completion and the editor remains responsive. Check an inherited
+custom item with a different scale and offset from its parent. Use a backup
+save when testing equipment migration; no live saves are used by the harness.
 
 The harness links the production equipment-snapshot, basic-modifier, armor
 ledger/persistence, asset-import, preview-identity, ammunition-guard, startup

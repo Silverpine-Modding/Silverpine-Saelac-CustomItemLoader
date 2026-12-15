@@ -27,6 +27,8 @@ public static partial class CustomItemApi
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> TemplateComponentRegistrations =
         new(StringComparer.OrdinalIgnoreCase);
+    private static readonly List<CustomItemInfo> Ordered = new();
+    private static IReadOnlyList<CustomItemInfo>? snapshot;
 
     /// <summary>Raised immediately after an item is inserted into ItemLibrary.Items.</summary>
     public static event EventHandler<CustomItemRegisteredEventArgs>? ItemRegistered;
@@ -41,9 +43,7 @@ public static partial class CustomItemApi
     public static IReadOnlyList<CustomItemInfo> GetRegisteredItems()
     {
         lock (Sync)
-            return ByQualifiedId.Values
-                .OrderBy(value => value.RegistrationIndex)
-                .ToArray();
+            return snapshot ??= Array.AsReadOnly(Ordered.ToArray());
     }
 
     /// <summary>
@@ -133,9 +133,11 @@ public static partial class CustomItemApi
                     $"{component.GetType().Name} to '{normalized}'.");
         }
 
-        info.Template.AddItemComponent(component);
+        if (component.item != null)
+            throw new ArgumentException("Supply a new component that does not already belong to an item.", nameof(component));
         try
         {
+            info.Template.AddItemComponent(component);
             CustomItemSafety.RequireValid(
                 info.Template,
                 $"Template component from '{ownerId.Trim()}' for " +
@@ -147,6 +149,7 @@ public static partial class CustomItemApi
         catch
         {
             info.Template.RemoveItemComponent(component);
+            component.item = null!;
             throw;
         }
     }
@@ -471,7 +474,7 @@ public static partial class CustomItemApi
         };
     }
 
-    private static void ValidateGlbCacheIdentity(
+    internal static void ValidateGlbCacheIdentity(
         string packDirectory,
         string packId,
         string itemId)
@@ -525,6 +528,8 @@ public static partial class CustomItemApi
                 ByQualifiedId.Count);
             ByQualifiedId.Add(qualifiedId, info);
             ByName.Add(template.name, info);
+            Ordered.Add(info);
+            snapshot = null;
         }
 
         RaiseSafely(
@@ -539,11 +544,7 @@ public static partial class CustomItemApi
         CustomItemInfo? info;
         lock (Sync)
         {
-            info = ByQualifiedId.Values.FirstOrDefault(value =>
-                value.SpriteKey.Equals(
-                    spriteKey,
-                    StringComparison.OrdinalIgnoreCase));
-            if (info == null)
+            if (!ByQualifiedId.TryGetValue(NormalizeQualifiedId(spriteKey), out info) || info.IsSpriteReady)
                 return;
             info.SetSpriteReady();
         }
@@ -561,9 +562,19 @@ public static partial class CustomItemApi
         string normalized = value.Trim();
         return normalized.StartsWith(
             "custom:",
-            StringComparison.OrdinalIgnoreCase)
+            StringComparison.OrdinalIgnoreCase) && normalized.IndexOf(':', "custom:".Length) >= 0
             ? normalized.Substring("custom:".Length)
             : normalized;
+    }
+
+    internal static void SourceSaved(string previous, string current)
+    {
+        if (previous.Length == 0) return;
+        lock (Sync)
+            foreach (var info in Ordered)
+                if (string.Equals(info.SourceJsonPath, previous, StringComparison.OrdinalIgnoreCase))
+                    info.MarkEdited(current);
+        if (previous != current) ItemPackLoader.RelocateSource(previous, current);
     }
 
     private static CustomItemInfo RequireItem(string qualifiedId)
@@ -689,7 +700,13 @@ public sealed class CustomItemInfo
     public string ItemId { get; }
     public string QualifiedId { get; }
     public string SpriteKey { get; }
-    public string SourceJsonPath { get; }
+    public string SourceJsonPath { get; private set; }
+    internal bool SourceEdited { get; private set; }
+    internal void MarkEdited(string path)
+    {
+        SourceJsonPath = path;
+        SourceEdited = true;
+    }
     public string DisplayName => Template.name;
     public ItemCategory Category => Template.itemCategory;
     public ItemSound Sound => Template.itemSound;

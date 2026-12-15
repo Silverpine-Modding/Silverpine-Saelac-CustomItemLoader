@@ -14,12 +14,13 @@ internal static class BasicAttributeModifierRuntime
             return;
 
         AttributeModifiersDefinition values = snapshot.Basic;
-        player.damagable.MaxHP += direction * values.maxHealth;
-        player.energy.ChangeMax(direction * values.maxEnergy);
+        if (values.maxHealth != 0) player.damagable.MaxHP += direction * values.maxHealth;
+        if (values.maxEnergy != 0) player.energy.ChangeMax(direction * values.maxEnergy);
+        if (values.normalArmor != 0) player.damagable.armorValues[DamageType.Normal] += direction * values.normalArmor;
+        if (values.fireArmor != 0) player.damagable.armorValues[DamageType.Fire] += direction * values.fireArmor;
+        if (values.frostArmor != 0) player.damagable.armorValues[DamageType.Frost] += direction * values.frostArmor;
+        if (values.carryCapacity == 0) return;
         player.worldInventory.inventory.maxBulk += direction * values.carryCapacity;
-        player.damagable.armorValues[DamageType.Normal] += direction * values.normalArmor;
-        player.damagable.armorValues[DamageType.Fire] += direction * values.fireArmor;
-        player.damagable.armorValues[DamageType.Frost] += direction * values.frostArmor;
         player.worldInventory.inventory.UpdateEncumbered();
         if (InventoryUI.Instance != null) InventoryUI.Instance.UpdateBulkBar();
     }

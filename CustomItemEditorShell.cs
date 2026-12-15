@@ -30,6 +30,7 @@ internal sealed partial class CustomItemEditorUI
     private float formWidth = EditorFormLayout.ContentWidth;
     private readonly List<Texture2D> skinTextures = new();
     private readonly List<SharedArtLibrary.Entry> libraryEntries = new();
+    private SharedArtLibrary.Entry[]? filteredArt;
     private readonly Dictionary<string, Sprite> libraryThumbnails = new();
     private readonly HashSet<string> failedLibraryThumbnails = new();
     private ItemDefinition? draggedItem;
@@ -155,7 +156,7 @@ internal sealed partial class CustomItemEditorUI
         if (packPickerOpen)
         {
             packScroll = GUILayout.BeginScrollView(packScroll, GUILayout.MaxHeight(260));
-            foreach (PackDocument candidate in documents.ToArray())
+            foreach (PackDocument candidate in documents)
                 if (GUILayout.Button((candidate.Pack.packId ?? Path.GetFileName(candidate.Path)) +
                         (candidate.Pack.enabled ? "" : " (disabled)")))
                 { SelectDocument(candidate); packPickerOpen = false; assetLibraryOpen = false; }
@@ -193,14 +194,15 @@ internal sealed partial class CustomItemEditorUI
         GUI.enabled = CurrentItem != null;
         if (GUILayout.Button("Duplicate")) DuplicateItem();
         GUILayout.EndHorizontal();
-        GUI.enabled = CurrentItem != null && document!.Pack.items!.Count > 1;
+        bool canRemove = document?.Pack.items is { Count: > 1 } rows && selectedItem >= 0 && selectedItem < rows.Count;
+        GUI.enabled = canRemove;
         if (GUILayout.Button("Remove selected")) removeConfirmation = true;
         GUI.enabled = true;
-        if (removeConfirmation)
+        if (removeConfirmation && canRemove)
         {
             GUILayout.Label("Remove this item from the pack?", editorMuted!);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Remove") && CurrentItem != null)
+            if (GUILayout.Button("Remove"))
             {
                 document!.Pack.items!.RemoveAt(selectedItem);
                 selectedItem = Mathf.Clamp(selectedItem, 0, document.Pack.items.Count - 1);
@@ -329,8 +331,17 @@ internal sealed partial class CustomItemEditorUI
         CancelOffsetDrag(); assetLibraryOpen = true; libraryPage = 0; artDeleteConfirmation = null;
         ReloadArtLibrary();
     }
+    private void CloseArtLibrary()
+    {
+        assetLibraryOpen = false;
+        artDeleteConfirmation = null;
+        ClearLibraryThumbnails();
+        filteredArt = null;
+        libraryEntries.Clear();
+    }
     private void ReloadArtLibrary()
     {
+        filteredArt = null;
         libraryRevision = Silverpine.ModdingTools.SharedArtApi.Revision;
         ClearLibraryThumbnails(); libraryEntries.Clear();
         try { libraryEntries.AddRange(SharedArtLibrary.ReadEntries(message => Plugin.Log.LogWarning("Art library: " + message))); }
@@ -339,10 +350,11 @@ internal sealed partial class CustomItemEditorUI
     }
     private void DrawArtLibrary()
     {
-        if (Event.current.type == EventType.Layout && libraryRevision != Silverpine.ModdingTools.SharedArtApi.Revision) ReloadArtLibrary();
+        if (!indexingArt && Event.current.type == EventType.Layout &&
+            libraryRevision != Silverpine.ModdingTools.SharedArtApi.Revision) ReloadArtLibrary();
         GUILayout.BeginVertical(GUI.skin.box);
         GUILayout.BeginHorizontal(); GUILayout.Label("Shared asset library", editorHeading!);
-        if (DrawActionButton("Back to editor", 190)) { assetLibraryOpen = false; artDeleteConfirmation = null; }
+        if (DrawActionButton("Back to editor", 190)) { CloseArtLibrary(); GUIUtility.ExitGUI(); }
         GUILayout.EndHorizontal();
         GUILayout.Label("BepInEx/shared/ArtLibrary · reusable cached views · original object names", editorMuted!);
         if (artDeleteConfirmation != null)
@@ -360,7 +372,11 @@ internal sealed partial class CustomItemEditorUI
         string search = DrawWrappedTextInput(librarySearch,
             availableWidth: DesignWidth - 2 * EditorFormLayout.OuterInset - SidebarWidth -
                 EditorFormLayout.PanelGap - 2 * EditorFormLayout.PanelInset);
-        if (search != librarySearch) { librarySearch = search; libraryPage = 0; ClearLibraryThumbnails(); }
+        if (search != librarySearch)
+        {
+            librarySearch = search; libraryPage = 0; libraryScroll = Vector2.zero;
+            filteredArt = null; ClearLibraryThumbnails();
+        }
         GUILayout.BeginHorizontal();
         GUI.enabled = !indexingArt;
         if (GUILayout.Button(indexingArt ? "Indexing pack art…" : "Index existing pack art")) IndexExistingArt();
@@ -369,7 +385,7 @@ internal sealed partial class CustomItemEditorUI
         GUI.enabled = true;
         if (GUILayout.Button("Refresh library")) ReloadArtLibrary();
         GUILayout.EndHorizontal();
-        var visible = libraryEntries.Where(entry => (entry.originalName + " " + entry.sourceFileName)
+        var visible = filteredArt ??= libraryEntries.Where(entry => librarySearch.Length == 0 || (entry.originalName + " " + entry.sourceFileName)
             .IndexOf(librarySearch, StringComparison.OrdinalIgnoreCase) >= 0).ToArray();
         int pages = Math.Max(1, (visible.Length + 7) / 8); libraryPage = Mathf.Clamp(libraryPage, 0, pages - 1);
         libraryScroll = GUILayout.BeginScrollView(libraryScroll);
@@ -389,13 +405,24 @@ internal sealed partial class CustomItemEditorUI
     }
     private void DrawArtCard(SharedArtLibrary.Entry entry)
     {
-        GUILayout.BeginVertical(GUI.skin.box, GUILayout.Width((DesignWidth - 24 - 290 - 80) / 2));
+        GUILayout.BeginVertical(GUI.skin.box, GUILayout.Width((DesignWidth - 2 * EditorFormLayout.OuterInset -
+            SidebarWidth - EditorFormLayout.PanelGap - 2 * EditorFormLayout.PanelInset - 48) / 2));
         GUILayout.Label(entry.originalName, editorHeading!);
         GUILayout.Label(entry.sourceFileName + " · " + entry.views.Length + " view(s)", editorMuted!);
         Rect rect = GUILayoutUtility.GetRect(180, 180, GUILayout.ExpandWidth(true));
+        if (failedLibraryThumbnails.Contains(entry.id))
+            GUI.Label(rect, "Preview unavailable. Repair the image and refresh the library.");
+        else DrawLibraryThumbnail(entry, rect);
+        GUI.enabled = CurrentItem != null && !failedLibraryThumbnails.Contains(entry.id);
+        if (GUILayout.Button("Use cached art")) { UseLibraryEntry(entry); GUIUtility.ExitGUI(); }
+        GUI.enabled = !indexingArt;
+        if (GUILayout.Button("Delete from library")) { artDeleteConfirmation = entry; GUIUtility.ExitGUI(); }
+        GUI.enabled = true; GUILayout.EndVertical();
+    }
+    private void DrawLibraryThumbnail(SharedArtLibrary.Entry entry, Rect rect)
+    {
         try
         {
-            if (failedLibraryThumbnails.Contains(entry.id)) throw new InvalidDataException("Refresh the library after repairing this image.");
             if (!libraryThumbnails.TryGetValue(entry.id, out Sprite thumbnail))
             {
                 var texture = new Texture2D(2, 2, TextureFormat.ARGB32, false);
@@ -412,11 +439,6 @@ internal sealed partial class CustomItemEditorUI
             DrawSpriteTexture(thumbnail, FitRect(rect, thumbnail.rect.width, thumbnail.rect.height));
         }
         catch (Exception error) { failedLibraryThumbnails.Add(entry.id); GUI.Label(rect, "Preview unavailable: " + error.Message); }
-        GUI.enabled = CurrentItem != null && !failedLibraryThumbnails.Contains(entry.id);
-        if (GUILayout.Button("Use cached art")) { UseLibraryEntry(entry); GUIUtility.ExitGUI(); }
-        GUI.enabled = !indexingArt;
-        if (GUILayout.Button("Delete from library")) { artDeleteConfirmation = entry; GUIUtility.ExitGUI(); }
-        GUI.enabled = true; GUILayout.EndVertical();
     }
     private void DeleteLibraryEntry(string id)
     {
@@ -438,6 +460,7 @@ internal sealed partial class CustomItemEditorUI
         try
         {
             string[] paths = SharedArtLibrary.CopyToPack(entry, GetPackFolder());
+            ResetNumbers();
             item.image = paths[0]; item.model = null; item.useCloneVisuals = false;
             item.artAssetId = entry.id; item.artOriginalName = entry.originalName;
             item.cachedArtRotations = paths.Length == 4
@@ -448,7 +471,7 @@ internal sealed partial class CustomItemEditorUI
                 item.furniture.rotationSprites = !item.furniture.turnable || item.cachedArtRotations == null ? null :
                     JsonConvert.DeserializeObject<FurnitureRotationSpritesDefinition>(JsonConvert.SerializeObject(item.cachedArtRotations));
             }
-            assetLibraryOpen = false; editorTab = 1; RefreshPreview();
+            CloseArtLibrary(); editorTab = 1; RefreshPreview();
             status = "Cached art copied into this pack. Save to keep it; no source GLB is required.";
         }
         catch (Exception error) { status = "Cannot use cached art: " + error.Message; }
@@ -458,7 +481,7 @@ internal sealed partial class CustomItemEditorUI
         if (CurrentItem == null || preview == null) return;
         try
         {
-            PublishItemArt(CurrentItem, GetPackFolder(), document?.Pack.packId ?? "");
+            PublishItemArt(CurrentItem, GetPackFolder(), CachePackId);
             ReloadArtLibrary(); status = "Art added to the shared library; pack files are unchanged.";
         }
         catch (Exception error) { status = "Cannot publish art: " + error.Message; }
@@ -470,6 +493,7 @@ internal sealed partial class CustomItemEditorUI
         string? modelPath = model ? ItemPackLoader.ResolveModelSourcePath(folder, item.model!, false) : null;
         string source = model ? item.model! : item.image ?? "";
         var pngs = new List<byte[]>();
+        var encoded = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         int count = item.furniture?.turnable == true ? 4 : 1;
         string main = model ? ItemPackLoader.FindReadableGlbCachePath(folder, packId, item.id ?? "") : ResolveAsset(folder, source);
         for (int i = 0; i < count; i++)
@@ -478,11 +502,16 @@ internal sealed partial class CustomItemEditorUI
             string path = i == 0 ? main : model
                 ? ItemPackLoader.FindReadableGlbCachePath(folder, packId, item.id ?? "", "__furniture_" + FurnitureRotationNames[i].ToLowerInvariant())
                 : string.IsNullOrWhiteSpace(directional) ? main : ResolveAsset(folder, directional!);
+            if (encoded.TryGetValue(path, out var bytes))
+            {
+                pngs.Add(bytes);
+                continue;
+            }
             var texture = new Texture2D(2, 2, TextureFormat.ARGB32, false);
             try
             {
                 if (!texture.LoadImage(File.ReadAllBytes(path), false)) throw new InvalidDataException("Cannot decode " + path);
-                pngs.Add(texture.EncodeToPNG());
+                pngs.Add(encoded[path] = texture.EncodeToPNG());
             }
             finally { Destroy(texture); }
         }
@@ -508,15 +537,17 @@ internal sealed partial class CustomItemEditorUI
                 if (item == null || item.useCloneVisuals) continue;
                 try
                 {
-                    string folder = pack.Workspace.GetFolder(Plugin.DefinitionDirectory, pack.Pack.packId ?? "");
-                    PublishItemArt(item, folder, pack.Pack.packId ?? ""); count++;
+                    string folder = pack.Workspace.Folder;
+                    if (folder.Length == 0 || !Directory.Exists(folder)) { skipped++; continue; }
+                    PublishItemArt(item, folder, pack.Workspace.CacheId(pack.Pack.packId ?? "")); count++;
                 }
                 catch (Exception error) { skipped++; Plugin.Log.LogWarning("Art index skipped '" + item.id + "': " + error.Message); }
                 status = $"Indexing art: {count} indexed; {skipped} skipped.";
                 yield return null;
             }
         indexingArt = false;
-        ReloadArtLibrary(); status = $"Indexed {count} item(s); {skipped} missing or unsupported sources skipped. Pack files are unchanged.";
+        if (assetLibraryOpen) ReloadArtLibrary();
+        status = $"Indexed {count} item(s); {skipped} missing or unsupported sources skipped. Pack files are unchanged.";
     }
     private void ClearLibraryThumbnails()
     {

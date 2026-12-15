@@ -158,6 +158,7 @@ ModSaveData.NotifyLoaded(); ActionQueue.Instance.Flush();
 Check(!Player.Instance.equippedItems.ContainsValue(item) && Player.Instance.damagable.MaxHP == 100,
     "a now non-equipable saved item is safely unequipped");
 
+AuditChecks.Equipment(Check);
 var npc = new Damagable(); npc.armorValues[DamageType.Normal] = 300; ArmorPersistence.Clamp(npc);
 byte[] npcSave = SaveArmor(npc);
 var restoredNpc = new Damagable(); restoredNpc.armorValues[DamageType.Normal] = 254;
@@ -216,6 +217,7 @@ Check(!VisualRules.HalfSizeWorldSprite(true, false, false), "GLB world size is i
 Check(VisualRules.HalfSizeWorldSprite(false, false, false) && !VisualRules.HalfSizeWorldSprite(false, true, false) &&
     !VisualRules.HalfSizeWorldSprite(false, false, true), "static sprites, pickupables and gold retain native sizing rules");
 
+AuditChecks.Markets(Check);
 var stock = new Inventory(); var crate = new Inventory { Capacity = 1 };
 var excludedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Custom Ore" };
 stock.items.AddRange(new[] { new Item { name = "Custom Ore" }, new Item { name = "Custom Ore" }, new Item { name = "Turnip" } });
@@ -230,6 +232,7 @@ Directory.CreateDirectory(temporary);
 try
 {
     string first = Path.Combine(temporary, "first"), second = Path.Combine(temporary, "second"), assets = Path.Combine(temporary, "assets");
+    AuditChecks.Files(temporary, Check);
     Directory.CreateDirectory(first); Directory.CreateDirectory(second);
     string a = Path.Combine(first, "preview.png"), b = Path.Combine(second, "preview.png");
     File.WriteAllBytes(a, new byte[] { 1, 2 }); File.WriteAllBytes(b, new byte[] { 3, 4 });
@@ -367,6 +370,7 @@ if (args.Length == 1)
 
     using var pluginAssembly = AssemblyDefinition.ReadAssembly(Path.Combine(args[0], "Plugin Development", "CustomItemLoader", "bin", "Release", "CustomItemLoader.dll"));
     var editor = pluginAssembly.MainModule.Types.Single(t => t.Name == "CustomItemEditorUI");
+    AuditChecks.Hooks(assembly, pluginAssembly, Check);
     bool Calls(MethodDefinition method, string target) => method.Body.Instructions.Any(i => i.Operand is MethodReference m && m.Name == target);
     var plugin = pluginAssembly.MainModule.Types.Single(t => t.Name == "Plugin");
     var awake = plugin.Methods.Single(m => m.Name == "Awake");
@@ -435,9 +439,30 @@ if (args.Length == 1)
         Calls(editor.Methods.Single(m => m.Name == "GetPackFolder"), "GetFolder"),
         "compiled editor saves and asset imports use the same stable pack workspace");
     var indexArt = editor.NestedTypes.Single(t => t.Name.StartsWith("<IndexArt>"));
-    Check(Calls(indexArt.Methods.Single(m => m.Name == "MoveNext"), "GetFolder"),
-        "background art indexing resolves each document's pinned workspace");
+    var indexStep = indexArt.Methods.Single(m => m.Name == "MoveNext");
+    Check(Calls(indexStep, "get_Folder") && Calls(indexStep, "CacheId") && !Calls(indexStep, "GetFolder"),
+        "art indexing uses pinned workspaces without creating draft folders or aliases");
     var loader = pluginAssembly.MainModule.Types.Single(t => t.Name == "ItemPackLoader");
+    var drawArt = editor.Methods.Single(m => m.Name == "DrawArtLibrary").Body.Instructions;
+    Check(drawArt.TakeWhile(i => i.Operand is not MethodReference method || method.Name != "get_Revision")
+        .Any(i => i.Operand is FieldReference field && field.Name == "indexingArt"),
+        "automatic catalog refresh is gated while art indexing is active");
+    var thumbnail = pluginAssembly.MainModule.Types.Single(t => t.Name == "GlbThumbnailRenderer");
+    var outerRender = thumbnail.NestedTypes.Single(t => t.Name.StartsWith("<RenderAsync>")).Methods.Single(m => m.Name == "MoveNext");
+    var innerRender = thumbnail.NestedTypes.Single(t => t.Name.StartsWith("<RenderCoreAsync>")).Methods.Single(m => m.Name == "MoveNext");
+    Check(Calls(outerRender, "WaitAsync") && Calls(outerRender, "RenderCoreAsync") && Calls(outerRender, "Release") &&
+        outerRender.Body.ExceptionHandlers.Any(h => h.HandlerType == Mono.Cecil.Cil.ExceptionHandlerType.Finally),
+        "the thumbnail gate is released in a finally outside import creation and disposal");
+    Check(Calls(innerRender, "CropToAlpha") && !Calls(innerRender, "GetPixels32") && !Calls(innerRender, "Apply") &&
+        Calls(innerRender, "Release"), "thumbnail readback delegates the only alpha scan to Silverpine and releases the target");
+    var display = pluginAssembly.MainModule.Types.Single(t => t.Name == "CustomGlbSpinDisplay");
+    Check(Calls(display.Methods.Single(m => m.Name == "Configure"), "ShowStaticSprite") &&
+        Calls(display.Methods.Single(m => m.Name == "Update"), "get_unscaledTime"),
+        "compiled inventory display includes a static fallback and a timed camera refresh");
+    Check(Calls(editor.Methods.Single(m => m.Name == "SelectionChanged"), "ResetNumbers") &&
+        editor.Methods.Single(m => m.Name == "SelectionChanged").Body.Instructions.Any(i =>
+            i.OpCode == Mono.Cecil.Cil.OpCodes.Stfld && i.Operand is FieldReference f && f.Name == "removeConfirmation"),
+        "selection changes invalidate numeric buffers and pending removal");
     Check(Calls(loader.Methods.Single(m => m.Name == "FindReadableGlbCachePath"), "Resolve"),
         "legacy GLB cache lookup also resolves renamed cache identities");
     Check(Calls(editor.Methods.Single(m => m.Name == "Open"), "set_EscapeHandler") &&

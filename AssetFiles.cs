@@ -11,7 +11,10 @@ internal static class AssetFiles
     // Length-delimited tuple: neither an item ID nor an addon suffix can alias
     // another cache entry. Keep the full digest, not a truncated display hash.
     internal static string CachePath(string folder, string pack, string item, string variant)
-        => Path.Combine(folder, ".cache", "v2-" + IdentityHash(PackCacheIdentity.Resolve(folder, pack), item, variant) + ".png");
+        => ResolvedCachePath(folder, PackCacheIdentity.Resolve(folder, pack), item, variant);
+
+    internal static string ResolvedCachePath(string folder, string identity, string item, string variant)
+        => Path.Combine(folder, ".cache", "v2-" + IdentityHash(identity, item, variant) + ".png");
 
     internal static string FurnitureName(string pack, string item) =>
         "cil_generated_furniture__v2_" + IdentityHash(pack, item, "furniture");
@@ -47,9 +50,16 @@ internal static class AssetFiles
     internal static void CopyCache(string source, string destination)
     {
         if (!File.Exists(source)) return;
-        WriteNewFile(destination, File.ReadAllBytes(source));
+        byte[] image = File.ReadAllBytes(source);
         string key = Path.ChangeExtension(source, ".key");
-        if (File.Exists(key)) WriteNewFile(Path.ChangeExtension(destination, ".key"), File.ReadAllBytes(key));
+        string targetKey = Path.ChangeExtension(destination, ".key");
+        byte[]? keyBytes = File.Exists(key) ? File.ReadAllBytes(key) : null;
+        // Check both halves before publishing either. An interrupted copy can
+        // be resumed, but never attach a different render key to an image.
+        if (File.Exists(targetKey) && (keyBytes == null || !Equal(keyBytes, File.ReadAllBytes(targetKey))))
+            throw new IOException("A different cache key already exists: " + targetKey);
+        WriteNewFile(destination, image);
+        if (keyBytes != null) WriteNewFile(targetKey, keyBytes);
     }
 
     private static void WriteNewFile(string destination, byte[] bytes)
@@ -75,8 +85,11 @@ internal static class AssetFiles
         // Commit complete images, never truncate the only distributed visual.
         // Image first: an interrupted key write merely triggers a re-render
         // when the source model is available; cache-only readers keep valid art.
+        string keyPath = Path.ChangeExtension(imagePath, ".key");
+        if (File.Exists(keyPath) && File.ReadAllText(keyPath) != key)
+            ReplaceGeneratedFile(keyPath, Array.Empty<byte>());
         ReplaceGeneratedFile(imagePath, png);
-        ReplaceGeneratedFile(Path.ChangeExtension(imagePath, ".key"), Encoding.UTF8.GetBytes(key));
+        ReplaceGeneratedFile(keyPath, Encoding.UTF8.GetBytes(key));
     }
 
     private static void ReplaceGeneratedFile(string path, byte[] bytes)
