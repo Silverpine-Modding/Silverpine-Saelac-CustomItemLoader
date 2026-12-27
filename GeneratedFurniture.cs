@@ -33,6 +33,7 @@ internal static class GeneratedFurnitureFactory
     private static readonly Dictionary<string, GeneratedFurnitureRecord>
         BySpriteKey = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> LegacyPrefabNames = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<GameObject, GeneratedFurnitureRecord> LiveInstances = new();
 
     internal static void Attach(
         Item item,
@@ -81,6 +82,7 @@ internal static class GeneratedFurnitureFactory
             registration = SerializablePrefabs.Register(Plugin.PluginGuid, prefabName, template);
             ItemComponent_Pickupable component = new(template);
             item.AddItemComponent(component);
+            CustomItemSafety.RequireValid(item, $"Generated furniture '{prefabName}'", item.spriteName);
 
             string qualifiedId = packId + ":" + itemId;
             var record = new GeneratedFurnitureRecord(
@@ -91,6 +93,7 @@ internal static class GeneratedFurnitureFactory
                 component,
                 settings,
                 sourceRotations,
+                placedRotations,
                 followsMain,
                 workbenchType,
                 light);
@@ -123,40 +126,15 @@ internal static class GeneratedFurnitureFactory
                 out GeneratedFurnitureRecord record))
             return;
 
-        Sprite placedSprite =
-            Plugin.ApplyPlacementScale(record.ItemTemplate, sourceSprite);
         for (int index = 0; index < record.SourceRotationSprites.Length; index++)
             if (record.RotationFollowsMain[index])
                 record.SourceRotationSprites[index] = sourceSprite;
-        Sprite[] placedRotations = CreatePlacedRotations(
-            record.ItemTemplate,
-            record.SourceRotationSprites,
-            GetPlacementScale(record.ItemTemplate));
-        ApplySprites(
-            record.Template,
-            placedSprite,
-            placedRotations,
-            record.Settings);
-        PickupableSpriteField.SetValue(record.ItemComponent, placedSprite);
+        RefreshInstances(record);
+        PickupableSpriteField.SetValue(record.ItemComponent, record.PlacedRotations[0]);
         SerializedGameObjectField.SetValue(
             record.ItemComponent,
             SerializationManager.SerializeSerializable(
                 new List<GameObject> { record.Template }));
-
-        foreach (Pickupable pickupable in Pickupable.allPickupables.ToArray())
-        {
-            if (pickupable == null ||
-                !TryGetRecord(
-                    pickupable.gameObject,
-                    out GeneratedFurnitureRecord instanceRecord) ||
-                !ReferenceEquals(instanceRecord, record))
-                continue;
-            ApplySprites(
-                pickupable.gameObject,
-                placedSprite,
-                placedRotations,
-                record.Settings);
-        }
     }
 
     internal static void UpdateRotationSprite(
@@ -173,37 +151,20 @@ internal static class GeneratedFurnitureFactory
 
         record.SourceRotationSprites[rotationIndex] = sourceSprite;
         record.RotationFollowsMain[rotationIndex] = false;
-        Sprite mainSource = Plugin.CustomSprites.TryGetValue(
-            record.SpriteKey,
-            out Sprite main)
-            ? main
-            : Plugin.ErrorSprite;
-        Sprite placedMain =
-            Plugin.ApplyPlacementScale(record.ItemTemplate, mainSource);
-        Sprite[] placedRotations = CreatePlacedRotations(
-            record.ItemTemplate,
-            record.SourceRotationSprites,
-            GetPlacementScale(record.ItemTemplate));
-        ApplySprites(
-            record.Template,
-            placedMain,
-            placedRotations,
-            record.Settings);
+        RefreshInstances(record);
+    }
 
-        foreach (Pickupable pickupable in Pickupable.allPickupables.ToArray())
-        {
-            if (pickupable == null ||
-                !TryGetRecord(
-                    pickupable.gameObject,
-                    out GeneratedFurnitureRecord instanceRecord) ||
-                !ReferenceEquals(instanceRecord, record))
-                continue;
-            ApplySprites(
-                pickupable.gameObject,
-                placedMain,
-                placedRotations,
-                record.Settings);
-        }
+    private static void RefreshInstances(GeneratedFurnitureRecord record)
+    {
+        var placed = CreatePlacedRotations(record.ItemTemplate, record.SourceRotationSprites,
+            GetPlacementScale(record.ItemTemplate));
+        record.PlacedRotations = placed;
+        ApplySprites(record.Template, placed[0], placed, record.Settings);
+        if (record.Instances.Count == 0) return;
+        // A renderer change can trigger other mods' callbacks. Snapshot just
+        // the affected instances, not every pickupable in the current world.
+        foreach (var instance in new List<GameObject>(record.Instances))
+            if (instance != null) ApplySprites(instance, placed[0], placed, record.Settings);
     }
 
     internal static bool TryCreateItem(
@@ -227,23 +188,12 @@ internal static class GeneratedFurnitureFactory
                 out GeneratedFurnitureRecord record))
             return;
 
+        if (gameObject == record.Template) return;
         gameObject.hideFlags = HideFlags.None;
-        Sprite sourceSprite = Plugin.CustomSprites.TryGetValue(
-            record.SpriteKey,
-            out Sprite sprite)
-            ? sprite
-            : Plugin.ErrorSprite;
-        Sprite placedSprite =
-            Plugin.ApplyPlacementScale(record.ItemTemplate, sourceSprite);
-        Sprite[] placedRotations = CreatePlacedRotations(
-            record.ItemTemplate,
-            record.SourceRotationSprites,
-            GetPlacementScale(record.ItemTemplate));
-        ApplySprites(
-            gameObject,
-            placedSprite,
-            placedRotations,
-            record.Settings);
+        LiveInstances[gameObject] = record;
+        record.Instances.Add(gameObject);
+        var placed = record.PlacedRotations;
+        ApplySprites(gameObject, placed[0], placed, record.Settings);
         // Awake covers both new placement and instances reconstructed from saves.
         FurnitureSpriteLighting.ApplyDiffuse(gameObject.GetComponent<SpriteRenderer>());
 
@@ -255,6 +205,21 @@ internal static class GeneratedFurnitureFactory
 
         if (!gameObject.activeSelf)
             gameObject.SetActive(true);
+    }
+
+    internal static void ForgetInstance(GameObject instance)
+    {
+        // Names can change during placement; detach by identity on teardown.
+        if (LiveInstances.Remove(instance, out var record)) record.Instances.Remove(instance);
+    }
+
+    // Native pickupable queries deserialize a temporary prefab and call
+    // ObjectPool.CallStarts for each answer. Only bypass those reads when
+    // the owning item is one of our generated furniture definitions.
+    internal static bool TryGetPlacement(ItemComponent_Pickupable component, out GeneratedFurnitureRecord record)
+    {
+        record = null!;
+        return component.item?.spriteName is string key && BySpriteKey.TryGetValue(key, out record!);
     }
 
     private static void CreateTemplate(
@@ -460,6 +425,7 @@ internal sealed class GeneratedFurnitureRecord
         ItemComponent_Pickupable itemComponent,
         FurnitureDefinition settings,
         Sprite[] sourceRotationSprites,
+        Sprite[] placedRotations,
         bool[] rotationFollowsMain,
         CustomItemWorkbenchType workbenchType,
         LightDefinition? light)
@@ -471,6 +437,7 @@ internal sealed class GeneratedFurnitureRecord
         ItemComponent = itemComponent;
         Settings = settings;
         SourceRotationSprites = sourceRotationSprites;
+        PlacedRotations = placedRotations;
         RotationFollowsMain = rotationFollowsMain;
         WorkbenchType = workbenchType;
         Light = light;
@@ -483,6 +450,8 @@ internal sealed class GeneratedFurnitureRecord
     internal ItemComponent_Pickupable ItemComponent { get; }
     internal FurnitureDefinition Settings { get; }
     internal Sprite[] SourceRotationSprites { get; }
+    internal Sprite[] PlacedRotations { get; set; }
+    internal HashSet<GameObject> Instances { get; } = new();
     internal bool[] RotationFollowsMain { get; }
     internal CustomItemWorkbenchType WorkbenchType { get; }
     internal LightDefinition? Light { get; }
@@ -493,6 +462,57 @@ internal static class GeneratedFurnitureAwakePatch
 {
     private static void Postfix(Pickupable __instance) =>
         GeneratedFurnitureFactory.RestoreInstance(__instance.gameObject);
+}
+
+[HarmonyPatch(typeof(ItemComponent_Pickupable), "GetSnappingOffset")]
+internal static class GeneratedFurnitureSnapPatch
+{
+    private static bool Prefix(ItemComponent_Pickupable __instance, ref int __result)
+    {
+        if (!GeneratedFurnitureFactory.TryGetPlacement(__instance, out var record)) return true;
+        __result = record.Settings.snappingOffset;
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(ItemComponent_Pickupable), "CanBePlacedOnWalls")]
+internal static class GeneratedFurnitureWallPatch
+{
+    private static bool Prefix(ItemComponent_Pickupable __instance, ref bool __result)
+    {
+        if (!GeneratedFurnitureFactory.TryGetPlacement(__instance, out var record)) return true;
+        __result = record.Settings.allowWallPlacement;
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(ItemComponent_Pickupable), "IsTurnable")]
+internal static class GeneratedFurnitureTurnPatch
+{
+    private static bool Prefix(ItemComponent_Pickupable __instance, ref bool __result)
+    {
+        if (!GeneratedFurnitureFactory.TryGetPlacement(__instance, out var record)) return true;
+        __result = record.Settings.turnable;
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(ItemComponent_Pickupable), "GetSprite")]
+internal static class GeneratedFurnitureCursorPatch
+{
+    private static bool Prefix(ItemComponent_Pickupable __instance, int rotation, ref Sprite __result)
+    {
+        if (!GeneratedFurnitureFactory.TryGetPlacement(__instance, out var record)) return true;
+        __result = record.PlacedRotations[VisualRules.FurnitureView(record.Settings.turnable, rotation)];
+        return __result == null;
+    }
+}
+
+[HarmonyPatch(typeof(Pickupable), "OnDestroy")]
+internal static class GeneratedFurnitureDestroyPatch
+{
+    private static void Prefix(Pickupable __instance) =>
+        GeneratedFurnitureFactory.ForgetInstance(__instance.gameObject);
 }
 
 [HarmonyPatch(typeof(Pickupable), nameof(Pickupable.GenerateItem))]

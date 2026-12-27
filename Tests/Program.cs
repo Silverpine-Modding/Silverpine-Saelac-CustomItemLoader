@@ -16,6 +16,25 @@ void Check(bool value, string message)
 
 LifecycleChecks.Run(Check);
 FurnitureLightingChecks.Run(Check);
+{
+    var pickup = new ItemComponent_Pickupable { Sprite = new UnityEngine.Sprite() };
+    var chair = new Item { spriteName = "", Components = { pickup } };
+    var preview = new InventoryPreviewSource(chair);
+    Check(preview.Sprite == pickup.Sprite && preview.Matches(new InventoryPreviewSource(chair)),
+        "a furniture pickup displays its stored sprite and reuses it on re-selection");
+    var table = new Item { spriteName = "", Components = { new ItemComponent_Pickupable { Sprite = new UnityEngine.Sprite() } } };
+    Check(!preview.Matches(new InventoryPreviewSource(table)), "different furniture with empty keys cannot share a cached preview");
+    pickup.Sprite = new UnityEngine.Sprite();
+    Check(!preview.Matches(new InventoryPreviewSource(chair)), "a changed pickup orientation invalidates the previous sprite");
+    Check(new InventoryPreviewSource(new Item { spriteName = null! }).Sprite == null,
+        "a missing pickup sprite leaves no artwork to draw");
+    chair.spriteName = "custom:test:chair";
+    var keyed = new InventoryPreviewSource(chair);
+    Plugin.CustomSprites[chair.spriteName] = new UnityEngine.Sprite();
+    Check(!keyed.Matches(preview) && keyed.Sprite == Plugin.CustomSprites[chair.spriteName] && keyed.Sprite != pickup.Sprite,
+        "registered furniture prefers its latest custom artwork over its placement sprite");
+    Plugin.CustomSprites.Clear();
+}
 PackRenameChecks.Run(Check);
 
 float panelBudget = 2 * EditorFormLayout.OuterInset + EditorFormLayout.SidebarWidth +
@@ -196,6 +215,10 @@ Check(CanUse(ranged), "valid charged ammunition reaches native ranged use");
 ItemLibrary.Items.Add(bow); ItemLibrary.Items.Add(ammo);
 int warnings = Plugin.Log.Messages.Count; CustomAmmunitionSafety.ValidateRegisteredWeapons();
 Check(Plugin.Log.Messages.Count == warnings, "post-registration validation accepts forward ammunition references");
+ammo.name = "ARROWS";
+CustomAmmunitionSafety.ValidateRegisteredWeapons();
+Check(Plugin.Log.Messages.Count == warnings, "ammunition validation follows native case-insensitive inventory lookup");
+ammo.name = "Arrows";
 bow.inventory = null!;
 Check(!CanUse(ranged), "unowned ranged items cannot dereference a missing inventory");
 
@@ -233,6 +256,7 @@ try
 {
     string first = Path.Combine(temporary, "first"), second = Path.Combine(temporary, "second"), assets = Path.Combine(temporary, "assets");
     AuditChecks.Files(temporary, Check);
+    if (args.Contains("--bench")) AuditChecks.BenchmarkLegacyLookup(temporary, Check);
     Directory.CreateDirectory(first); Directory.CreateDirectory(second);
     string a = Path.Combine(first, "preview.png"), b = Path.Combine(second, "preview.png");
     File.WriteAllBytes(a, new byte[] { 1, 2 }); File.WriteAllBytes(b, new byte[] { 3, 4 });
@@ -354,7 +378,7 @@ Check(!previewIdentity.Matches(document, selected, "renamed-pack", "items.json",
 Check(!previewIdentity.Matches(document, selected, "pack", "moved.json", "settings-one", 1), "changing pack destination rejects a pending preview");
 Check(!previewIdentity.Matches(document, selected, "pack", "items.json", "settings-one", 2), "clear or close invalidates a pending preview generation");
 
-if (args.Length == 1)
+if (args.Length > 0 && args[0] != "--bench")
 {
     using var assembly = AssemblyDefinition.ReadAssembly(Path.Combine(args[0], "Silverpine_Data", "Managed", "Assembly-CSharp.dll"));
     var damage = assembly.MainModule.Types.Single(t => t.Name == "Damagable");
@@ -423,6 +447,8 @@ if (args.Length == 1)
     Check(Calls(columnPair, "UseColumns") && Calls(columnPair, "ColumnWidth") && Calls(columnPair, "Width"),
         "rendered column groups use the tested width budget and stacking threshold");
     var choiceValue = editor.Methods.Single(m => m.Name == "DrawChoiceValue");
+    Check(Calls(choiceValue, "TryGetValue") && Calls(editor.Methods.Single(m => m.Name == "DrawEquipmentSlotChoice"), "Remove"),
+        "selector measurements are cached and invalidated when equipment choices change");
     Check(Calls(choiceValue, "CalcSize") && Calls(choiceValue, "CalcHeight") && Calls(choiceValue, "Height") &&
         !Calls(choiceValue, "get_skin"), "selector text uses its drawing style for both width and explicit wrapped height");
     Check(new[] { "DrawChoice", "DrawEquipmentSlotChoice" }.All(name =>
@@ -443,6 +469,9 @@ if (args.Length == 1)
     Check(Calls(indexStep, "get_Folder") && Calls(indexStep, "CacheId") && !Calls(indexStep, "GetFolder"),
         "art indexing uses pinned workspaces without creating draft folders or aliases");
     var loader = pluginAssembly.MainModule.Types.Single(t => t.Name == "ItemPackLoader");
+    Check(Calls(loader.Methods.Single(m => m.Name == "RegisterPack"), "ReleaseUnpublishedSprite") &&
+        Calls(loader.Methods.Single(m => m.Name == "RegisterPack"), "ReadForRegistration"),
+        "registration isolates malformed rows and releases views owned by rejected items");
     var drawArt = editor.Methods.Single(m => m.Name == "DrawArtLibrary").Body.Instructions;
     Check(drawArt.TakeWhile(i => i.Operand is not MethodReference method || method.Name != "get_Revision")
         .Any(i => i.Operand is FieldReference field && field.Name == "indexingArt"),
@@ -456,6 +485,11 @@ if (args.Length == 1)
     Check(Calls(innerRender, "CropToAlpha") && !Calls(innerRender, "GetPixels32") && !Calls(innerRender, "Apply") &&
         Calls(innerRender, "Release"), "thumbnail readback delegates the only alpha scan to Silverpine and releases the target");
     var display = pluginAssembly.MainModule.Types.Single(t => t.Name == "CustomGlbSpinDisplay");
+    var renderPatch = pluginAssembly.MainModule.Types.Single(t => t.Name == "CustomGlbInventoryRenderPatch").Methods.Single(m => m.Name == "Prefix");
+    Check(!Calls(renderPatch, "IsNullOrWhiteSpace") && Calls(renderPatch, "TryGetRenderTexture") &&
+        Calls(display.Methods.Single(m => m.Name == "ShowStaticSprite"), "get_Sprite") &&
+        Calls(display.Methods.Single(m => m.Name == "Matches"), "Matches"),
+        "the installed inventory hook forwards empty keys and uses the preview source for drawing and cache reuse");
     Check(Calls(display.Methods.Single(m => m.Name == "Configure"), "ShowStaticSprite") &&
         Calls(display.Methods.Single(m => m.Name == "Update"), "get_unscaledTime"),
         "compiled inventory display includes a static fallback and a timed camera refresh");
@@ -484,6 +518,11 @@ if (args.Length == 1)
         Calls(furniture.Methods.Single(m => m.Name == "RestoreInstance"), "ApplyDiffuse"),
         "compiled furniture creation and load restoration apply native diffuse lighting");
     var applySprites = furniture.Methods.Single(m => m.Name == "ApplySprites");
+    Check(Calls(furniture.Methods.Single(m => m.Name == "RefreshInstances"), "get_Instances") &&
+        Calls(furniture.Methods.Single(m => m.Name == "ForgetInstance"), "Remove") &&
+        !furniture.Methods.Where(m => m.HasBody).SelectMany(m => m.Body.Instructions)
+            .Any(i => i.Operand is FieldReference f && f.Name == "allPickupables"),
+        "art refresh targets tracked instances without scanning the world's pickup list");
     Check(Calls(applySprites, "GetOrCreateRenderer") && !Calls(applySprites, "ApplyDiffuse") &&
         !Calls(applySprites, "set_sharedMaterial") && !Calls(applySprites, "set_material"),
         "compiled asynchronous sprite refresh does not reset existing pickup highlight materials");

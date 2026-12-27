@@ -204,7 +204,7 @@ public static partial class CustomItemApi
             JToken value;
             try
             {
-                value = JToken.Parse(json);
+                value = PackJson.Read<JToken>(json) ?? JValue.CreateNull();
             }
             catch (JsonException exception)
             {
@@ -612,7 +612,8 @@ public static partial class CustomItemApi
         out string sourceText)
     {
         sourceText = File.ReadAllText(info.SourceJsonPath);
-        document = JObject.Parse(sourceText);
+        document = PackJson.Read<JObject>(sourceText) ??
+            throw new InvalidDataException("The source item pack is empty.");
         string sourcePackId = document.GetValue(
             "packId",
             StringComparison.OrdinalIgnoreCase)?.Value<string>() ?? "";

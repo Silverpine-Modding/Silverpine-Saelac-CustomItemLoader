@@ -26,20 +26,26 @@ internal static class CustomItemMarketStartPatch
         CustomMarketStockRecovery.ReturnExcludedStock(__instance, warnIfFull: true);
         var omitted = CustomMarketStockRecovery.ExcludedNames(customItems);
         int excluded = __instance.marketItems.RemoveAll(entry => entry != null && omitted.Contains(entry.itemName));
-        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var existing = new Dictionary<string, MarketItem>(StringComparer.OrdinalIgnoreCase);
         foreach (MarketItem entry in __instance.marketItems)
-            if (entry != null) existing.Add(entry.itemName);
+            if (entry?.itemName != null) existing.TryAdd(entry.itemName, entry);
         int included = 0;
         foreach (CustomItemInfo customItem in customItems)
         {
-            if (omitted.Contains(customItem.DisplayName) || !existing.Add(customItem.DisplayName))
-                continue;
-
+            if (omitted.Contains(customItem.DisplayName)) continue;
             Item item = customItem.Template;
+            if (existing.TryGetValue(item.name, out var listing))
+            {
+                // SellStock matches crate names exactly, then divides price by maxPrice.
+                listing.itemName = item.name;
+                if (listing.maxPrice <= 0f)
+                    listing.price = listing.minPrice = listing.maxPrice = 1f;
+                continue;
+            }
             __instance.marketItems.Add(new MarketItem(
                 item.name,
-                item.value * 0.25f,
-                item.value * 2f,
+                item.value == 0 ? 1f : item.value * 0.25f,
+                item.value == 0 ? 1f : item.value * 2f,
                 item.value * 0.5f));
             included++;
         }
@@ -89,7 +95,7 @@ internal static class CustomMarketStockRecovery
         if (excluded.Count == 0) return;
         if (Stock.GetValue(market) is not Inventory source ||
             Crate.GetValue(market) is not WorldInventory world || world.inventory == null) return;
-        int remaining = MarketStockRecovery.ReturnToCrate(source, world.inventory, excluded);
+        int remaining = MarketStockRecovery.ReturnToCrate(source, world.inventory, excluded, warnIfFull);
         if (remaining > 0 && warnIfFull)
             Plugin.Log.LogWarning($"{remaining} excluded custom market item(s) are waiting for room in the market crate. They are preserved and will be returned on the next sale check with available space.");
     }

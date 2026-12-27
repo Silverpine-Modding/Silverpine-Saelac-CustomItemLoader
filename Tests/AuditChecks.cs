@@ -5,9 +5,89 @@ using SilverpineMods.CustomItemLoader;
 
 internal static class AuditChecks
 {
+    internal static void BenchmarkLegacyLookup(string root, Action<bool, string> check)
+    {
+        // Synthetic, unambiguous legacy names. No game saves or user packs.
+        var folder = Directory.CreateDirectory(Path.Combine(root, "lookup-benchmark")).FullName;
+        string cache = Directory.CreateDirectory(Path.Combine(folder, ".cache")).FullName;
+        string json = Path.Combine(folder, "items.json");
+        string[] items = Enumerable.Range(0, 100).Select(i => "chair" + i).ToArray();
+        string[] views = { "", "__furniture_right", "__furniture_back", "__furniture_left" };
+        File.WriteAllText(json, JsonConvert.SerializeObject(new { packId = "demo",
+            items = items.Select(id => new { id, model = "demo.glb", furniture = new { turnable = true } }) }));
+        foreach (string item in items)
+        foreach (string view in views)
+            File.WriteAllText(Path.Combine(cache, "demo__" + item + view + ".png"), "test");
+
+        // Reference query mirrors the old per-PNG ownership scan on this
+        // fixture (all characters legal, one JSON document, no aliases).
+        string Scan(string item, string view)
+        {
+            string current = AssetFiles.CachePath(folder, "demo", item, view);
+            string name = "demo__" + item + view;
+            string legacy = Path.Combine(cache, name + ".png");
+            if (File.Exists(current) || !File.Exists(legacy)) return current;
+            foreach (string path in Directory.GetFiles(folder, "*.json"))
+            {
+                var pack = JsonConvert.DeserializeObject<ItemPackDefinition>(File.ReadAllText(path))!;
+                string owner = PackCacheIdentity.Resolve(folder, pack.packId!);
+                foreach (var row in pack.items!)
+                foreach (var suffix in views)
+                    if (string.Equals(name, owner + "__" + row!.id + suffix, StringComparison.OrdinalIgnoreCase) &&
+                        AssetFiles.ResolvedCachePath(folder, owner, row.id!, suffix) != current) return current;
+            }
+            return legacy;
+        }
+
+        string[] Measure(string label, Func<string,string,string> find)
+        {
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var results = (from item in items from view in views select find(item, view)).ToArray();
+            clock.Stop();
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+            Console.WriteLine($"BENCH {label}: {results.Length} paths, {clock.Elapsed.TotalMilliseconds:F1} ms, {allocated:N0} allocated bytes");
+            return results;
+        }
+        string Indexed(PackArtLookup batch, string item, string view) =>
+            batch.Find(folder, "demo", item, view, message => throw new Exception(message));
+        Scan(items[0], views[0]);
+        Indexed(new PackArtLookup(), items[0], views[0]);
+        var reference = Measure("per-view scan", Scan);
+        var lookup = new PackArtLookup();
+        var actual = Measure("batch index", (item, view) => Indexed(lookup, item, view));
+        check(reference.SequenceEqual(actual) && actual.All(File.Exists), "all benchmark paths match the reference ownership scan");
+    }
+
     internal static void Files(string root, Action<bool, string> check)
     {
         string folder = Directory.CreateDirectory(Path.Combine(root, "audit")).FullName;
+        const string mixed = """{"packId":"Mixed","items":[{"id":"one","value":2},{"id":"bad","value":"oops"},{"id":"three","value":3}]}""";
+        var warnings = new List<string>();
+        var recovered = PackJson.ReadForRegistration(mixed, warnings.Add);
+        check(recovered?.items?.Count == 2 && recovered.items[1]?.id == "three" &&
+            warnings.Count == 1 && warnings[0].Contains("[1] 'bad'"), "one bad row does not discard valid siblings");
+        bool strict = false;
+        try { PackJson.Read<ItemPackDefinition>(mixed); } catch (JsonException) { strict = true; }
+        check(strict, "editor does not open and overwrite partially recovered packs");
+        var metadata = PackJson.Read<ItemPackDefinition>("{'stamp':'2025-01-01T02:03:04+08:00','$id':'client'}");
+        check(metadata?.extensionData?["stamp"].Type == Newtonsoft.Json.Linq.JTokenType.String &&
+            (string?)metadata.extensionData["$id"] == "client", "date-like and metadata extension fields survive editing");
+
+        string legacyFolder = Directory.CreateDirectory(Path.Combine(folder, "legacy")).FullName;
+        string cache = Directory.CreateDirectory(Path.Combine(legacyFolder, ".cache")).FullName;
+        string legacy = Path.Combine(cache, "p__chair__furniture_right.png");
+        string document = Path.Combine(legacyFolder, "pack.json");
+        File.WriteAllText(legacy, "image");
+        File.WriteAllText(document, "{'packId':'p','items':[{'id':'chair','model':'one.glb','furniture':{'turnable':true}}]}");
+        var lookup = new PackArtLookup();
+        string Find(PackArtLookup batch) => batch.Find(legacyFolder, "p", "chair", "__furniture_right", warnings.Add);
+        check(Find(lookup) == legacy, "unambiguous legacy view resolves");
+        File.WriteAllText(document, "{'packId':'p','items':[{'id':'chair__furniture_right','model':'two.glb'}]}");
+        check(Find(lookup) == legacy && Find(new PackArtLookup()) != legacy, "legacy claims are reused within one scan and refreshed on the next");
+        string modern = AssetFiles.CachePath(legacyFolder, "p", "chair", "__furniture_right");
+        File.WriteAllText(modern, "new");
+        check(Find(lookup) == modern, "a newly generated v2 view wins over the legacy index");
         var queue = new DeferredPacks();
         queue.Add("mod.b", "old");
         queue.Add("mod.a", "old");
@@ -21,11 +101,20 @@ internal static class AuditChecks
         File.WriteAllText(z, "{}");
         File.WriteAllText(a, "{}");
         File.WriteAllText(a + ".bak", "{}");
-        check(PackFileStore.FindPacks(folder, _ => { }).SequenceEqual(new[] { a, z }),
+        check(PackFileStore.FindPacks(folder, _ => { }).SequenceEqual(new[] { a, document, z }),
             "editor and loader share deterministic JSON discovery, excluding backups");
 
         string model = Path.Combine(folder, "test.glb");
         File.WriteAllText(model, "abc");
+        check(AssetFiles.Resolve(folder, "./test.glb") == model &&
+            AssetFiles.Resolve(folder, "missing.glb", false) == Path.Combine(folder, "missing.glb"),
+            "the common asset resolver supports relative references and absent cache-only models");
+        foreach (string invalidPath in new[] { "../elsewhere.png", model, "file.png:stream", "" })
+        {
+            bool blocked = false;
+            try { AssetFiles.Resolve(folder, invalidPath, false); } catch (InvalidDataException) { blocked = true; }
+            check(blocked, "invalid asset path refused: " + Path.GetFileName(invalidPath));
+        }
         var batch = new ModelHashes();
         var hash = batch.Get(model);
         check(hash.Base64 == "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=" &&
@@ -68,6 +157,20 @@ internal static class AuditChecks
 
     internal static void Equipment(Action<bool, string> check)
     {
+        var draft = new EditorNumbers();
+        var edited = new ItemDefinition { id = "boots" };
+        var drafts = new Dictionary<ItemDefinition, EditorNumbers> { [edited] = draft, [new()] = new() };
+        draft.Text["item.value"] = "-";
+        draft.Text["light.radius"] = "1e";
+        draft.Invalid.UnionWith(draft.Text.Keys);
+        draft.Forget("light.");
+        check(draft.Text.Count == 1 && draft.Text["item.value"] == "-" &&
+            EditorNumbers.ErrorIn(drafts) == "'boots': item.value", "invalid inputs on another item still block saving after a light toggle");
+        drafts.Remove(edited);
+        check(EditorNumbers.ErrorIn(drafts) == null, "removing a draft with invalid inputs unblocks the pack");
+        check(VisualRules.FurnitureView(true, -1) == 3 && VisualRules.FurnitureView(true, -6) == 2 &&
+            VisualRules.FurnitureView(true, 5) == 1 && VisualRules.FurnitureView(false, 3) == 0,
+            "generated cursor uses native rotation wrapping and fixed furniture always shows front");
         var previousItems = ItemLibrary.Items;
         var first = new Item { name = "Original" };
         ItemLibrary.Items = new() { null!, first, new Item { name = "ORIGINAL" } };
@@ -110,6 +213,11 @@ internal static class AuditChecks
             "missing saved custom items cannot leave a null occupant blocking the next equip");
 
         var old = CustomAttributeModifierApi.GetExtensionFields();
+        refused = false;
+        try { CustomAttributeModifierApi.RegisterExtensionField("MAXHEALTH", "Collision", "", -1, 1); }
+        catch (ArgumentException) { refused = true; }
+        check(refused && ReferenceEquals(old, CustomAttributeModifierApi.GetExtensionFields()),
+            "add-ons cannot overwrite built-in attribute keys with different casing");
         CustomAttributeModifierApi.RegisterExtensionField("audit.rate", "Test rate", "", -10, 10);
         var fields = CustomAttributeModifierApi.GetExtensionFields();
         check(fields.Count == old.Count + 1 && ReferenceEquals(fields, CustomAttributeModifierApi.GetExtensionFields()),
@@ -141,7 +249,7 @@ internal static class AuditChecks
     {
         var market = new Market();
         var native = new MarketItem("Turnip", 1, 4, 2);
-        var included = new MarketItem("Kept", 2, 8, 4);
+        var included = new MarketItem("KEPT", 2, 8, 4);
         market.marketItems.AddRange(new[] { native, included, new MarketItem("Excluded", 1, 4, 2) });
         market.Stock.items.Add(new Item { name = "Excluded" });
         var items = CustomItemApi.TestItems;
@@ -157,6 +265,14 @@ internal static class AuditChecks
             "market reconciliation is idempotent and preserves existing listings and saved prices");
         check(market.Crate.items.Single().name == "Excluded" && market.Stock.items.Count == 0,
             "reconciliation returns excluded goods before removing the listing");
+        check(included.itemName == "Kept" && included.maxPrice == 8, "market crate accepts the current spelling without changing valid prices");
+        items.Add(new() { Template = new Item { name = "Free" }, MarketBehavior = CustomItemMarketBehavior.Include });
+        reconcile.Invoke(null, new object[] { market });
+        var free = market.marketItems.Single(m => m.itemName == "Free");
+        check(free.maxPrice == 1 && free.price == 1, "zero-value listings use the game's one-gold sale floor");
+        free.maxPrice = free.price = 0;
+        reconcile.Invoke(null, new object[] { market });
+        check(float.IsFinite(free.price / free.maxPrice), "an existing zero-price listing has a finite sale chance");
         var current = items.ToArray();
         var exclusions = CustomMarketStockRecovery.ExcludedNames(current);
         check(exclusions.SetEquals(new[] { "Excluded" }) &&
@@ -192,6 +308,6 @@ internal static class AuditChecks
             })), "installed game matches " + patch.Name + " target and injected parameters");
             count++;
         }
-        check(count >= 23, "checked all " + count + " declared Harmony patch classes");
+        check(count >= 28, "checked all " + count + " declared Harmony patch classes");
     }
 }

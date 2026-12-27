@@ -1,7 +1,6 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using HarmonyLib;
 
 namespace SilverpineMods.CustomItemLoader;
@@ -21,13 +20,14 @@ internal static class CustomAmmunitionSafety
     // Run after all packs/plugins have registered, so forward references work.
     internal static void ValidateRegisteredWeapons()
     {
+        var catalog = new ItemCatalog();
         foreach (Item item in ItemLibrary.Items)
         {
-            if (!IsCustom(item)) continue;
+            if (!IsCustom(item) || item.GetItemComponent<ItemComponent_RangedWeapon>() == null) continue;
             foreach (var weapon in item.GetItemComponents<ItemComponent_RangedWeapon>())
             {
                 string name = GetName(weapon);
-                Item? ammo = ItemLibrary.Items.FirstOrDefault(i => i != null && i.name == name);
+                Item? ammo = catalog.Find(name);
                 if (ammo?.GetItemComponent<ItemComponent_Charges>() != null) continue;
                 if (warned.Add(item.spriteName + "|" + name))
                     Plugin.Log.LogError("Custom ranged item '" + item.name + "' (" + item.spriteName +

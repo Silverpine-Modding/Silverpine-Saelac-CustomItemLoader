@@ -49,13 +49,11 @@ internal static class CustomGlbInventorySpin
         out RenderTexture renderTexture)
     {
         renderTexture = null!;
-        if (item == null || string.IsNullOrWhiteSpace(item.spriteName))
-        {
-            Stop();
-            return false;
-        }
-        Definitions.TryGetValue(item.spriteName, out CustomGlbSpinDefinition definition);
-        if (definition == null && !Plugin.CustomSprites.ContainsKey(item.spriteName))
+        var source = new InventoryPreviewSource(item);
+        CustomGlbSpinDefinition? definition = null;
+        if (source.Key.Length != 0 &&
+            !Definitions.TryGetValue(source.Key, out definition) &&
+            !Plugin.CustomSprites.ContainsKey(source.Key))
         {
             Stop();
             return false;
@@ -63,7 +61,7 @@ internal static class CustomGlbInventorySpin
 
         if (allowCached &&
             activeDisplay != null &&
-            activeDisplay.Matches(item.spriteName, resolution))
+            activeDisplay.Matches(source, resolution))
         {
             renderTexture = activeDisplay.RenderTexture;
             return true;
@@ -89,14 +87,13 @@ internal static class CustomGlbInventorySpin
         try
         {
             activeDisplay = manager.gameObject.AddComponent<CustomGlbSpinDisplay>();
-            renderTexture = activeDisplay.Configure(item.spriteName, definition, resolution);
+            renderTexture = activeDisplay.Configure(source, definition, resolution);
         }
         catch (Exception error)
         {
             Stop();
             Plugin.Log.LogWarning("Could not prepare the custom inventory display: " + error.Message);
-            // InventoryUI accepts an empty texture; native mesh lookup cannot
-            // resolve this custom key and would just allocate another target.
+            // Native mesh lookup cannot resolve a custom or empty key.
             renderTexture = null!;
         }
         return true;
@@ -139,7 +136,7 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
     private static readonly Vector3 Stage = new(425f, 425f, 425f);
 
     private readonly List<UnityEngine.Object> temporary = new();
-    private string spriteKey = "";
+    private InventoryPreviewSource source;
     private Vector2Int resolution;
     private RenderTexture? renderTexture;
     private Camera? renderCamera;
@@ -147,16 +144,17 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
     private GltfImport? import;
     private int generation;
     private bool ready;
-    private float nextRender;
+    private float lastRender;
+    private Sprite? displayedSprite;
 
     internal RenderTexture RenderTexture => renderTexture!;
 
     internal RenderTexture Configure(
-        string key,
+        InventoryPreviewSource source,
         CustomGlbSpinDefinition? definition,
         Vector2Int requestedResolution)
     {
-        spriteKey = key;
+        this.source = source;
         resolution = new Vector2Int(
             Mathf.Clamp(requestedResolution.x, 32, 1024),
             Mathf.Clamp(requestedResolution.y, 32, 1024));
@@ -168,12 +166,11 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
             RenderTextureFormat.ARGB32)
         {
             filterMode = FilterMode.Point,
-            name = "CustomItemInventorySpin_" + key
+            name = "CustomItemInventorySpin_" + source.Key
         };
         if (!renderTexture.Create())
             throw new InvalidOperationException("Could not allocate the custom inventory render target.");
-        // InventoryUI asks for a render target even for a PNG or a cache-only
-        // model. Do not pass those sprite keys to the native mesh loader.
+        // InventoryUI always enables its RawImage, even for sprite-only items.
         if (definition == null || definition.Failed)
         {
             ShowStaticSprite();
@@ -197,23 +194,25 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
         AddLight(Stage + new Vector3(2f, 2f, 2f), 1.4f);
         AddLight(Stage + new Vector3(-2f, 1f, 2f), 0.8f);
         AddLight(Stage + new Vector3(0f, -2f, 1f), 0.35f);
-        renderCamera.Render();
+        ShowStaticSprite();
 
         int token = ++generation;
         LoadAsync(definition, token);
         return renderTexture;
     }
 
-    internal bool Matches(string key, Vector2Int requestedResolution) =>
-        spriteKey.Equals(key, StringComparison.OrdinalIgnoreCase) &&
+    internal bool Matches(InventoryPreviewSource requestedSource, Vector2Int requestedResolution) =>
+        source.Matches(requestedSource) &&
         resolution.x == Mathf.Clamp(requestedResolution.x, 32, 1024) &&
         resolution.y == Mathf.Clamp(requestedResolution.y, 32, 1024) &&
-        renderTexture != null;
+        renderTexture != null && renderTexture.IsCreated();
 
     private async void LoadAsync(
         CustomGlbSpinDefinition definition,
         int token)
     {
+        // The display may be destroyed before glTFast finishes adding children.
+        GameObject? stagingRoot = null;
         GltfImport? loadedImport = null;
         try
         {
@@ -222,16 +221,13 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
                 throw new InvalidOperationException(
                     "glTFast could not load the custom inventory GLB.");
             if (this == null || token != generation)
-            {
-                loadedImport.Dispose();
                 return;
-            }
 
-            spinRoot = new GameObject("CustomItemInventorySpinRoot");
-            spinRoot.SetActive(false);
+            stagingRoot = new GameObject("CustomItemInventorySpinRoot");
+            stagingRoot.SetActive(false);
             GameObject orientation =
                 new("CustomItemInventorySpinOrientation");
-            orientation.transform.SetParent(spinRoot.transform, false);
+            orientation.transform.SetParent(stagingRoot.transform, false);
             GameObject scene =
                 new("CustomItemInventorySpinScene");
             scene.transform.SetParent(orientation.transform, false);
@@ -239,13 +235,9 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
                 throw new InvalidOperationException(
                     "glTFast could not instantiate the custom inventory GLB.");
             if (this == null || token != generation)
-            {
-                UnityEngine.Object.Destroy(spinRoot);
-                loadedImport.Dispose();
                 return;
-            }
 
-            spinRoot.SetActive(true);
+            stagingRoot.SetActive(true);
             Renderer[] renderers =
                 scene.GetComponentsInChildren<Renderer>(includeInactive: true);
             if (renderers.Length == 0)
@@ -277,42 +269,46 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
                     definition.Settings.zoom,
                     0.1f,
                     10f) / largest);
-            spinRoot.transform.position = Stage;
-            SetLayerRecursively(spinRoot, PreviewLayer);
+            stagingRoot.transform.position = Stage;
+            SetLayerRecursively(stagingRoot, PreviewLayer);
+            renderCamera!.Render();
+            spinRoot = stagingRoot;
+            stagingRoot = null;
             import = loadedImport;
+            loadedImport = null;
+            lastRender = Time.unscaledTime;
             ready = true;
-            renderCamera?.Render();
         }
         catch (Exception exception)
         {
             if (this == null || token != generation)
-            {
-                loadedImport?.Dispose();
                 return;
-            }
             ready = false;
             definition.Failed = true;
-            if (spinRoot != null) spinRoot.SetActive(false);
-            import = null;
-            loadedImport?.Dispose();
             Plugin.Log.LogError(
-                $"Could not create inventory 3D spin for '{spriteKey}': " +
+                $"Could not create inventory 3D spin for '{source.Key}': " +
                 exception);
             // The inventory already holds this target. Keep it useful until closed.
             ShowStaticSprite();
+        }
+        finally
+        {
+            if (stagingRoot != null) DestroyImmediate(stagingRoot);
+            loadedImport?.Dispose();
         }
     }
 
     private void ShowStaticSprite()
     {
-        if (renderTexture == null || !Plugin.CustomSprites.TryGetValue(spriteKey, out Sprite sprite) ||
-            sprite == null || sprite.texture == null) return;
+        if (renderTexture == null) return;
         RenderTexture? previous = RenderTexture.active;
         try
         {
             // Preserve aspect ratio and transparent margins in the square slot.
             RenderTexture.active = renderTexture;
             GL.Clear(true, true, Color.clear);
+            Sprite? sprite = displayedSprite = source.Sprite;
+            if (sprite == null || sprite.texture == null) return;
             GL.PushMatrix();
             try
             {
@@ -339,16 +335,16 @@ internal sealed class CustomGlbSpinDisplay : MonoBehaviour
             Destroy(this);
             return;
         }
-        if (!ready || spinRoot == null || renderCamera == null)
+        if (!ready)
+        {
+            if (!ReferenceEquals(displayedSprite, source.Sprite)) ShowStaticSprite();
             return;
-        spinRoot.transform.Rotate(
-            0f,
-            40f * Time.unscaledDeltaTime,
-            0f,
-            Space.World);
-        // Match Silverpine's inventory render cadence without slowing rotation.
-        if (Time.unscaledTime < nextRender) return;
-        nextRender = Time.unscaledTime + 0.05f;
+        }
+        float now = Time.unscaledTime;
+        float elapsed = now - lastRender;
+        if (elapsed < 0.05f || spinRoot == null || renderCamera == null) return;
+        lastRender = now;
+        spinRoot.transform.Rotate(0f, 40f * elapsed, 0f, Space.World);
         renderCamera.Render();
     }
 
@@ -439,12 +435,14 @@ internal static class CustomGlbInventoryRenderPatch
         bool allowCachedRenderTexture,
         ref RenderTexture __result)
     {
-        if (item == null || string.IsNullOrWhiteSpace(item.spriteName))
+        if (item == null)
         {
-            CustomGlbInventorySpin.Stop();
+            if (startCoroutines) CustomGlbInventorySpin.Stop();
             __result = null!;
             return false;
         }
+        // Native GetPreview reads back its own camera. It is not a selection.
+        if (!startCoroutines) return true;
         if (Plugin.TryGetInheritedVisualSource(item, out Item source) &&
             (CustomItemSafety.IsCustom(source) || __instance.Has3DModel(source)))
         {

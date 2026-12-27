@@ -28,7 +28,7 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "renegadex.silverpine.customitemloader";
     public const string PluginName = "Custom Item Loader";
-    public const string PluginVersion = "3.0.10";
+    public const string PluginVersion = "3.0.11";
 
     internal static ManualLogSource Log = null!;
     internal static readonly Dictionary<string, Sprite> CustomSprites =
@@ -354,6 +354,23 @@ public sealed class Plugin : BaseUnityPlugin
         ScaledPlacementSprites[cacheKey] = scaled;
         TransformedPlacementSprites.Add(scaled.GetInstanceID());
         return scaled;
+    }
+
+    // Only called for a newly decoded, unpublished sprite. Never release
+    // inherited visuals, the global fallback or another item's scaled views.
+    internal static void ReleaseUnpublishedSprite(Sprite sprite)
+    {
+        int id = sprite.GetInstanceID();
+        foreach (var key in ScaledPlacementSprites.Keys.Where(k => k.Source == id).ToArray())
+        {
+            Sprite scaled = ScaledPlacementSprites[key];
+            ScaledPlacementSprites.Remove(key);
+            TransformedPlacementSprites.Remove(scaled.GetInstanceID());
+            UnityEngine.Object.Destroy(scaled);
+        }
+        var texture = sprite.texture;
+        UnityEngine.Object.Destroy(sprite);
+        if (texture != null) UnityEngine.Object.Destroy(texture);
     }
 }
 
@@ -877,8 +894,8 @@ internal static class ItemPackLoader
         RegistrationResult result,
         string? retrySlot = null)
     {
-        ItemPackDefinition? pack = JsonConvert.DeserializeObject<ItemPackDefinition>(
-            File.ReadAllText(jsonPath));
+        ItemPackDefinition? pack = PackJson.ReadForRegistration(
+            File.ReadAllText(jsonPath), message => Plugin.Log.LogWarning($"{jsonPath}: {message}"));
         if (pack == null)
             throw new InvalidDataException("The JSON file contains no item pack.");
 
@@ -898,6 +915,7 @@ internal static class ItemPackLoader
             if (retrySlot != null && !string.Equals(definition?.equipmentSlot?.Trim(), retrySlot,
                     StringComparison.OrdinalIgnoreCase)) continue;
             string definitionId = definition?.id ?? "<missing id>";
+            Sprite[]? uncommittedViews = null;
             try
             {
                 if (definition == null)
@@ -1018,7 +1036,7 @@ internal static class ItemPackLoader
                         definition.id!,
                         modelPath,
                         settings,
-                        spriteKey, hashes: result.Hashes);
+                        spriteKey, lookup: result.Art);
                     sprite = TryLoadCachedSprite(
                         primaryPending,
                         out Sprite cached)
@@ -1045,6 +1063,7 @@ internal static class ItemPackLoader
 
                 Sprite[] rotationSprites =
                     { sprite, sprite, sprite, sprite };
+                uncommittedViews = rotationSprites;
                 bool[] rotationFollowsMain =
                     { true, true, true, true };
                 if (placement == PlacementMode.GeneratedPrefab &&
@@ -1058,7 +1077,7 @@ internal static class ItemPackLoader
                         sprite,
                         rotationSprites,
                         rotationFollowsMain,
-                        pendingGlbs, result.Hashes);
+                        pendingGlbs, result.Art);
 
                 if (placement == PlacementMode.GeneratedPrefab)
                     GeneratedFurnitureFactory.Attach(
@@ -1076,6 +1095,8 @@ internal static class ItemPackLoader
                 // This final gate also protects future registration paths.
                 EnsureFurniturePickupableInvariant(item, placement);
 
+                CustomItemSafety.AddTemplate(item, spriteKey, $"Custom item '{qualifiedId}'");
+                uncommittedViews = null;
                 Plugin.CustomSprites.Add(spriteKey, sprite);
                 if ((!definition.useCloneVisuals && !string.IsNullOrWhiteSpace(definition.model)) ||
                     (definition.useCloneVisuals && cloneSource != null && Plugin.GlbVisualSpriteKeys.Contains(cloneSource.spriteName)))
@@ -1114,14 +1135,8 @@ internal static class ItemPackLoader
                         spriteKey,
                         slot.SlotType);
                 }
-                CustomItemSafety.AddTemplate(
-                    item,
-                    spriteKey,
-                    $"Custom item '{qualifiedId}'");
-                result.RegisteredCount++;
                 bool spriteIsReady =
                     !ReferenceEquals(sprite, Plugin.ErrorSprite);
-                result.PendingGlbs.AddRange(pendingGlbs);
                 CustomItemApi.PublishRegistered(
                     pack.packId!,
                     definition.id!,
@@ -1133,11 +1148,22 @@ internal static class ItemPackLoader
                     marketBehavior,
                     definition.repairMaterial,
                     definition.light);
+                result.RegisteredCount++;
+                result.PendingGlbs.AddRange(pendingGlbs);
                 Plugin.Log.LogInfo(
                     $"Registered custom item '{item.name}' ({pack.packId}:{definition.id}).");
             }
             catch (Exception exception)
             {
+                if (uncommittedViews != null)
+                {
+                    Sprite main = uncommittedViews[0];
+                    for (int i = 1; i < uncommittedViews.Length; i++)
+                        if (uncommittedViews[i] != null && !ReferenceEquals(uncommittedViews[i], main))
+                            Plugin.ReleaseUnpublishedSprite(uncommittedViews[i]);
+                    if (definition?.useCloneVisuals == false && !ReferenceEquals(main, Plugin.ErrorSprite))
+                        Plugin.ReleaseUnpublishedSprite(main);
+                }
                 Plugin.Log.LogError(
                     $"Skipped item '{definitionId}' in " +
                     $"'{jsonPath}': {exception}");
@@ -1255,7 +1281,7 @@ internal static class ItemPackLoader
         string cacheSuffix = "",
         bool updatesMainSprite = true,
         int furnitureRotationIndex = -1,
-        ModelHashes? hashes = null)
+        PackArtLookup? lookup = null)
     {
         if (!Path.GetExtension(modelPath).Equals(
                 ".glb",
@@ -1263,9 +1289,10 @@ internal static class ItemPackLoader
             throw new InvalidDataException(
                 "Model assets must use the .glb extension.");
 
-        string stable = PackCacheIdentity.Resolve(packDirectory, packId);
+        lookup ??= new PackArtLookup();
+        string stable = lookup.Resolve(packDirectory, packId);
         string cachePath = AssetFiles.ResolvedCachePath(packDirectory, stable, itemId, cacheSuffix);
-        var source = File.Exists(modelPath) ? (hashes ?? new ModelHashes()).Get(modelPath) : null;
+        var source = File.Exists(modelPath) ? lookup.Hashes.Get(modelPath) : null;
         return new PendingGlb(
             modelPath,
             settings,
@@ -1275,7 +1302,7 @@ internal static class ItemPackLoader
             source == null ? null : ComputeCacheKey(source.Base64, settings),
             updatesMainSprite,
             furnitureRotationIndex,
-            FindLegacyCache(packDirectory, stable, itemId, cacheSuffix, cachePath));
+            lookup.FindLegacy(packDirectory, stable, itemId, cacheSuffix, cachePath, message => Plugin.Log.LogWarning(message)));
     }
 
     private static void PrepareFurnitureRotations(
@@ -1287,7 +1314,7 @@ internal static class ItemPackLoader
         Sprite mainSprite,
         Sprite[] rotationSprites,
         bool[] rotationFollowsMain,
-        ICollection<PendingGlb> pendingGlbs, ModelHashes hashes)
+        ICollection<PendingGlb> pendingGlbs, PackArtLookup lookup)
     {
         FurnitureDefinition furniture = definition.furniture!;
         if (definition.UsesImageVisuals)
@@ -1335,7 +1362,7 @@ internal static class ItemPackLoader
                 spriteKey + ":furniture:" + rotationName,
                 "__furniture_" + rotationName,
                 updatesMainSprite: false,
-                furnitureRotationIndex: rotationIndex, hashes: hashes);
+                furnitureRotationIndex: rotationIndex, lookup: lookup);
             if (TryLoadCachedSprite(pending, out Sprite cached))
             {
                 rotationSprites[rotationIndex] = cached;
@@ -1493,47 +1520,8 @@ internal static class ItemPackLoader
     {
         string stable = PackCacheIdentity.Resolve(packDirectory, packId);
         string current = AssetFiles.ResolvedCachePath(packDirectory, stable, itemId, cacheSuffix);
-        return FindLegacyCache(packDirectory, stable, itemId, cacheSuffix, current);
-    }
-
-    private static string FindLegacyCache(
-        string packDirectory, string stable, string itemId, string cacheSuffix, string current)
-    {
-        if (File.Exists(current)) return current;
-        string legacyName = SanitizeFileName(stable + "__" + itemId + cacheSuffix);
-        string legacy = Path.Combine(packDirectory, ".cache", legacyName + ".png");
-        if (!File.Exists(legacy)) return current;
-
-        // An old PNG contains no ownership metadata. Reject an ambiguous old
-        // name instead of silently giving two different items the same image.
-        var claims = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current };
-        foreach (string json in Directory.GetFiles(packDirectory, "*.json"))
-        {
-            ItemPackDefinition? pack;
-            try { pack = JsonConvert.DeserializeObject<ItemPackDefinition>(File.ReadAllText(json)); }
-            catch { continue; }
-            if (pack?.items == null || pack.packId == null) continue;
-            string owner = PackCacheIdentity.Resolve(packDirectory, pack.packId);
-            foreach (ItemDefinition? item in pack.items)
-            {
-                if (item?.id == null || string.IsNullOrWhiteSpace(item.model)) continue;
-                string[] variants = item.furniture?.turnable == true
-                    ? new[] { "", "__furniture_right", "__furniture_back", "__furniture_left" }
-                    : new[] { "" };
-                foreach (string variant in variants)
-                    if (string.Equals(legacyName,
-                        SanitizeFileName(owner + "__" + item.id + variant),
-                        StringComparison.OrdinalIgnoreCase))
-                        claims.Add(AssetFiles.ResolvedCachePath(packDirectory, owner, item.id, variant));
-            }
-        }
-        if (claims.Count > 1)
-        {
-            Plugin.Log.LogWarning("Ambiguous legacy GLB cache '" + legacy +
-                "'. Re-render the affected items from their source GLBs.");
-            return current;
-        }
-        return legacy;
+        return new PackArtLookup().FindLegacy(packDirectory, stable, itemId, cacheSuffix, current,
+            message => Plugin.Log.LogWarning(message));
     }
 
     private static string GetMainSpriteKey(string spriteKey)
@@ -1710,21 +1698,7 @@ internal static class ItemPackLoader
     private static string ResolvePackPath(
         string packDirectory,
         string relativePath,
-        bool requireExists = true)
-    {
-        if (Path.IsPathRooted(relativePath))
-            throw new InvalidDataException("Asset paths must be relative to their JSON file.");
-
-        string root = Path.GetFullPath(packDirectory)
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
-            Path.DirectorySeparatorChar;
-        string path = Path.GetFullPath(Path.Combine(packDirectory, relativePath));
-        if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Asset paths cannot leave the item-pack folder.");
-        if (requireExists && !File.Exists(path))
-            throw new FileNotFoundException("Referenced asset was not found.", path);
-        return path;
-    }
+        bool requireExists = true) => AssetFiles.Resolve(packDirectory, relativePath, requireExists);
 
     private static T ParseEnum<T>(string? value, string field) where T : struct
     {
@@ -1735,12 +1709,6 @@ internal static class ItemPackLoader
         return result;
     }
 
-    private static string SanitizeFileName(string value)
-    {
-        foreach (char invalid in Path.GetInvalidFileNameChars())
-            value = value.Replace(invalid, '_');
-        return value;
-    }
 }
 
 internal static class ExternalSpriteLoader
@@ -1954,6 +1922,17 @@ internal static class GlbThumbnailRenderer
                 fallbackTextures.Add(texture);
         }
 
+        // Index once per import. First match wins, as in the old linear scan.
+        var byMaterial = new Dictionary<Material, int>();
+        var byName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int index = 0; index < import.MaterialCount; index++)
+        {
+            var material = import.GetMaterial(index);
+            if (material == null) continue;
+            byMaterial.TryAdd(material, index);
+            byName.TryAdd(material.name, index);
+        }
+
         int fallbackIndex = 0;
         int sourceSlotIndex = 0;
         var replacements = new Dictionary<Material, Material>();
@@ -1970,11 +1949,13 @@ internal static class GlbThumbnailRenderer
                     safe[slot] = reused;
                     continue;
                 }
-                int sourceMaterialIndex =
-                    FindSourceMaterialIndex(
-                        import,
-                        original,
-                        sourceSlot);
+                int sourceMaterialIndex = FindSourceMaterialIndex(
+                    import, original, byMaterial, byName);
+                bool matchedMaterial = sourceMaterialIndex >= 0;
+                // A stripped material can still match by primitive order, but
+                // this fallback is slot-specific, not reusable across meshes.
+                if (!matchedMaterial && sourceSlot < import.MaterialCount)
+                    sourceMaterialIndex = sourceSlot;
                 Texture? texture = GetBaseColorTexture(
                     import,
                     sourceMaterialIndex,
@@ -2022,7 +2003,7 @@ internal static class GlbThumbnailRenderer
                 if (original != null)
                 {
                     CopyTextureTransform(original, replacement);
-                    if (sourceMaterialIndex >= 0) replacements.Add(original, replacement);
+                    if (matchedMaterial) replacements.Add(original, replacement);
                 }
                 safe[slot] = replacement;
             }
@@ -2031,54 +2012,22 @@ internal static class GlbThumbnailRenderer
     }
 
     private static int FindSourceMaterialIndex(
-        GltfImport import,
-        Material? material,
-        int sourceSlotIndex)
+        GltfImport import, Material? material,
+        Dictionary<Material, int> byMaterial, Dictionary<string, int> byName)
     {
-        if (material != null)
-        {
-            for (int i = 0; i < import.MaterialCount; i++)
-                if (ReferenceEquals(import.GetMaterial(i), material) ||
-                    import.GetMaterial(i) == material)
-                    return i;
+        if (material == null) return -1;
+        if (byMaterial.TryGetValue(material, out int index)) return index;
+        string name = material.name;
+        if (byName.TryGetValue(name, out index)) return index;
 
-            for (int i = 0; i < import.MaterialCount; i++)
-            {
-                Material imported = import.GetMaterial(i);
-                if (imported != null &&
-                    string.Equals(
-                        imported.name,
-                        material.name,
-                        StringComparison.OrdinalIgnoreCase))
-                    return i;
-            }
-
-            // Some glTFast versions generate Material_0, Material_1, and so
-            // on instead of preserving the source names.
-            const string generatedPrefix = "Material_";
-            int marker = material.name.LastIndexOf(
-                generatedPrefix,
-                StringComparison.OrdinalIgnoreCase);
-            if (marker >= 0)
-            {
-                string suffix = new(
-                    material.name
-                        .Substring(marker + generatedPrefix.Length)
-                        .TakeWhile(char.IsDigit)
-                        .ToArray());
-                if (int.TryParse(suffix, out int generatedIndex) &&
-                    generatedIndex >= 0 &&
-                    generatedIndex < import.MaterialCount)
-                    return generatedIndex;
-            }
-        }
-
-        // When built-player shader stripping leaves instantiated Unity
-        // materials as empty "fake null" objects, glTFast still creates
-        // renderer material slots in source primitive order.
-        return sourceSlotIndex >= 0 && sourceSlotIndex < import.MaterialCount
-            ? sourceSlotIndex
-            : -1;
+        const string generatedPrefix = "Material_";
+        int marker = name.LastIndexOf(generatedPrefix, StringComparison.OrdinalIgnoreCase);
+        if (marker < 0) return -1;
+        int start = marker + generatedPrefix.Length;
+        int end = start;
+        while (end < name.Length && char.IsDigit(name[end])) end++;
+        return int.TryParse(name.Substring(start, end - start), out index) &&
+            index >= 0 && index < import.MaterialCount ? index : -1;
     }
 
     private static Texture? GetBaseColorTexture(
@@ -2248,26 +2197,6 @@ internal static class GlbThumbnailRenderer
         value.layer = layer;
         foreach (Transform child in value.transform)
             SetLayerRecursively(child.gameObject, layer);
-    }
-}
-
-internal sealed class ItemPackDefinition
-{
-    public string? packId;
-    public bool enabled = true;
-    public List<ItemDefinition?>? items;
-    [JsonExtensionData] public IDictionary<string, JToken>? extensionData;
-
-    internal void Validate(string path)
-    {
-        if (string.IsNullOrWhiteSpace(packId))
-            throw new InvalidDataException($"Pack '{path}' has no packId.");
-        if (packId.Any(character =>
-                !(char.IsLetterOrDigit(character) || character is '.' or '_' or '-')))
-            throw new InvalidDataException(
-                "packId may contain only letters, numbers, dots, underscores, and hyphens.");
-        if (items == null || items.Count == 0)
-            throw new InvalidDataException($"Pack '{packId}' contains no items.");
     }
 }
 
@@ -2944,7 +2873,7 @@ internal enum PlacementMode
 internal sealed class RegistrationResult
 {
     internal ItemCatalog Catalog { get; } = new();
-    internal ModelHashes Hashes { get; } = new();
+    internal PackArtLookup Art { get; } = new();
     internal int RegisteredCount;
     internal List<PendingGlb> PendingGlbs { get; } = new();
 }

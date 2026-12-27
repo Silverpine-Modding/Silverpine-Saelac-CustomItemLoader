@@ -213,6 +213,9 @@ public static class CustomAttributeModifierApi
     private static readonly Dictionary<string, CustomAttributeModifierField>
         Fields = new(StringComparer.OrdinalIgnoreCase);
     private static IReadOnlyList<CustomAttributeModifierField>? fieldSnapshot;
+    private static readonly HashSet<string> BuiltInFields = new(
+        typeof(AttributeModifiersDefinition).GetFields().Select(field => field.Name),
+        StringComparer.OrdinalIgnoreCase);
 
     public static CustomAttributeModifierField RegisterExtensionField(
         string id,
@@ -230,6 +233,8 @@ public static class CustomAttributeModifierApi
             throw new ArgumentException(
                 "Modifier IDs may contain only letters, numbers, dots, " +
                 "underscores, and hyphens.", nameof(id));
+        if (BuiltInFields.Contains(id))
+            throw new ArgumentException($"'{id}' is a built-in attribute field.", nameof(id));
         if (string.IsNullOrWhiteSpace(displayName))
             throw new ArgumentException("A display name is required.", nameof(displayName));
         if (float.IsNaN(minimum) || float.IsInfinity(minimum) ||

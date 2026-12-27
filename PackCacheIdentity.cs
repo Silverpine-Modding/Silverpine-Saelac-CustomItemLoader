@@ -22,6 +22,8 @@ internal static class PackCacheIdentity
         return path;
     }
 
+    internal static Dictionary<string, string> ReadMap(string folder) => Parse(Read(MapPath(folder)));
+
     internal static string Resolve(string folder, string packId)
     {
         string? text = Read(MapPath(folder));

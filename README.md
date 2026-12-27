@@ -25,6 +25,31 @@ keeps the same on-disk format. Other mods can use `SharedArtApi` without CIL.
 CIL's `GlbCacheApi` remains a separate, model-render-cache migration API for
 add-ons; it does not implement or control the shared art library.
 
+## 3.0.11 furniture previews, performance and reliability
+
+The inventory preview now shows the sprite stored with picked-up furniture
+when there is no model to spin. Switching between pieces of furniture preserves
+each item's own artwork, even when their sprite names are blank.
+
+- Generated furniture reads its cursor views, wall rules, turning and snapping
+  from the registered prefab settings. The game still performs placement.
+  Newly rendered views refresh only the matching furniture instances.
+- Inventory spin keeps a thumbnail visible while loading. Switching items
+  no longer destroys an in-progress import's parent, and background icon
+  requests no longer stop the selected preview.
+- Pack scanning, art indexing and editor operations reuse legacy artwork
+  ownership lookups. GLB material matching is indexed per import.
+- A bad field type in one item no longer rejects valid siblings in an otherwise
+  readable pack. The log identifies the file and row. Correct the JSON before
+  editing: the editor never saves a partially recovered pack.
+- Numeric drafts survive changes of selection. Fix any invalid fields indicated
+  by Save Pack. Opening furniture or light settings no longer writes defaults.
+- Ammo lookup ignores capitalization. Generated and restored zero-price
+  custom market listings use the game's one-gold payout floor. Repair materials
+  extend only the native ore fields.
+- Image and model paths must stay inside the asset folder and cannot traverse
+  linked folders. Extension fields cannot reuse built-in attribute names.
+
 ## 3.0.10 reliability and performance
 
 - Late equipment-slot providers unblock their own items independently. Loading
@@ -335,7 +360,7 @@ session retains ownership. Pack edits do not hot-replace registered templates.
 
 ## API for crafting frameworks and other mods
 
-Custom Item Loader 3.0.10 exposes a public API in:
+Custom Item Loader 3.0.11 exposes a public API in:
 
 ```csharp
 using SilverpineMods.CustomItemLoader;

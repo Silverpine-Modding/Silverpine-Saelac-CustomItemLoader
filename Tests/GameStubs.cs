@@ -6,6 +6,8 @@ using SilverpineMods.AttributeExpansion;
 public enum DamageType { Normal, True, Fire, Frost }
 public enum Quality { Normal, Good, Great }
 public enum EquipmentSlotType { NotEquipable, Weapon, Chest, Legs, Ring, Fur, Waist, Neck, Head }
+public interface ISpriteProvider { UnityEngine.Sprite? Sprite { get; } }
+public sealed class ItemComponent_Pickupable : ISpriteProvider { public UnityEngine.Sprite? Sprite { get; set; } }
 public sealed class Damagable
 {
     public int MaxHP = 100;
@@ -61,6 +63,7 @@ public sealed class Inventory
     public int maxBulk = 100;
     public List<Item> items = new();
     public int Capacity = int.MaxValue;
+    public int GetItemCount() => items.Count;
     public void MoveAllItemsTo(Inventory target, Predicate<Item> predicate)
     {
         foreach (Item item in items.Where(i => predicate(i)).ToArray())
@@ -82,7 +85,7 @@ public sealed class Market
 public sealed class MarketItem(string name, float min, float max, float change)
 {
     public string itemName = name;
-    public float minPrice = min, maxPrice = max, maxChange = change;
+    public float minPrice = min, maxPrice = max, maxChange = change, price = min;
 }
 public static class MarketWords
 {
@@ -150,6 +153,7 @@ namespace UnityEngine
         public override int GetHashCode() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
     }
     public sealed class Material : Object { }
+    public sealed class Sprite : Object { }
     public sealed class SpriteRenderer : Object
     {
         public Material? sharedMaterial;
@@ -238,10 +242,19 @@ namespace Silverpine.ModdingTools
 }
 namespace SilverpineMods.CustomItemLoader
 {
+    internal sealed class ItemDefinition
+    {
+        public string? id;
+        public int value;
+        public string? model;
+        public FurnitureDefinition? furniture;
+    }
+    internal sealed class FurnitureDefinition { public bool turnable; }
     internal static class Plugin
     {
         public const string PluginGuid = "regression.tests";
         public static TestLog Log = new();
+        public static Dictionary<string, UnityEngine.Sprite> CustomSprites = new(StringComparer.OrdinalIgnoreCase);
         public static Dictionary<string, AttributeModifiersDefinition> AttributeModifiers = new();
         public static Action ResolveVisuals = () => { };
         internal static void ResolveAvailableInheritedVisuals() => ResolveVisuals();

@@ -8,6 +8,29 @@ namespace SilverpineMods.CustomItemLoader;
 
 internal static class AssetFiles
 {
+    internal static string Resolve(string folder, string relative, bool requireExists = true)
+    {
+        if (string.IsNullOrWhiteSpace(relative) || Path.IsPathRooted(relative) || relative.IndexOf(':') >= 0)
+            throw new InvalidDataException("Asset paths must be relative to their asset folder.");
+        string root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string path = Path.GetFullPath(Path.Combine(folder, relative));
+        var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!path.StartsWith(root + Path.DirectorySeparatorChar, comparison))
+            throw new InvalidDataException("Asset path leaves its folder.");
+        if (requireExists && !File.Exists(path))
+            throw new FileNotFoundException("Referenced asset was not found.", path);
+        // A nested directory junction may point outside the pack even when
+        // the normalized path starts with the correct folder.
+        for (string? current = path; current != null; current = Path.GetDirectoryName(current))
+        {
+            if ((File.Exists(current) || Directory.Exists(current)) &&
+                (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Linked asset paths are not supported.");
+            if (string.Equals(current, root, comparison)) break;
+        }
+        return path;
+    }
+
     // Length-delimited tuple: neither an item ID nor an addon suffix can alias
     // another cache entry. Keep the full digest, not a truncated display hash.
     internal static string CachePath(string folder, string pack, string item, string variant)

@@ -11,6 +11,27 @@ Build the Release DLL first: the binary checks inspect that output, not the copy
 installed in BepInEx. The game-directory argument enables installed-game checks.
 The harness requires the .NET 9 runtime even when using a newer SDK.
 
+For the optional 3.0.11 legacy cache benchmark, append `--bench` after the
+game directory argument. It resolves 400 views in a temporary 100-item pack,
+compares every path against a reference per-view scan and prints elapsed time
+and managed allocation totals. This tests lookup only, not rendering or FPS.
+
+3.0.11 also checks mixed-validity JSON, preservation of add-on data, draft
+validation across selections, path containment, legacy claim invalidation,
+market price and spelling recovery, ammo case, furniture cursor indices,
+compiled instance tracking and the added pickupable Harmony signatures.
+In Unity, compare placement of generated and native furniture. Scroll in both
+directions, test walls and snapping, place/pick up/save/reload, and watch a
+pending art refresh while two instances are visible. Switch between items
+while a GLB loads. Check that unrelated pack edits and invalid numeric drafts
+survive tab, item and pack changes and are discarded only on explicit close.
+
+Furniture preview checks cover pickup sprites with empty keys, switching items,
+orientation changes and custom artwork loaded after selection. In game, select
+a chair, then a table, then an Iron Sword. Confirm each piece of furniture
+shows its own artwork in the preview, the sword spins and closing the inventory
+releases the preview.
+
 The 3.0.10 audit covers all production C# files, including the public API,
 editor, startup, rendering, cache and pack handling, furniture, equipment,
 attributes, repairs and markets. Tests now enumerate the compiled Harmony

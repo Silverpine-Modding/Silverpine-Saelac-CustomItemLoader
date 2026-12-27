@@ -43,6 +43,7 @@ internal sealed partial class CustomItemEditorUI
     {
         if (editorSkin != null) return;
         editorSkin = Instantiate(GUI.skin);
+        choiceWidths.Clear();
         Texture2D Solid(Color color)
         {
             var texture = new Texture2D(1, 1); texture.SetPixel(0, 0, color); texture.Apply();
@@ -204,6 +205,7 @@ internal sealed partial class CustomItemEditorUI
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("Remove"))
             {
+                if (CurrentItem != null) document!.Drafts.Remove(CurrentItem);
                 document!.Pack.items!.RemoveAt(selectedItem);
                 selectedItem = Mathf.Clamp(selectedItem, 0, document.Pack.items.Count - 1);
                 removeConfirmation = false; SelectionChanged();
@@ -224,7 +226,7 @@ internal sealed partial class CustomItemEditorUI
         formWidth = PreviewPanelWidth - 2 * EditorFormLayout.PanelInset - EditorFormLayout.ScrollbarReserve;
         previewScroll = GUILayout.BeginScrollView(previewScroll);
         GUILayout.Label("Preview", editorHeading!);
-        int next = GUILayout.Toolbar(previewTab, new[] { "Inventory", "World" }, editorAction!, GUILayout.MinHeight(44));
+        int next = GUILayout.Toolbar(previewTab, PreviewTabs, editorAction!, GUILayout.MinHeight(44));
         if (next != previewTab) { previewTab = next; CancelOffsetDrag(); }
         GUILayout.Space(10);
         DrawPreviewBox(previewTab == 0 ? preview : placementPreview, previewTab == 1);
@@ -460,7 +462,8 @@ internal sealed partial class CustomItemEditorUI
         try
         {
             string[] paths = SharedArtLibrary.CopyToPack(entry, GetPackFolder());
-            ResetNumbers();
+            numbers.Forget("icon.");
+            numbers.Forget("item.furniture.glbRotations.");
             item.image = paths[0]; item.model = null; item.useCloneVisuals = false;
             item.artAssetId = entry.id; item.artOriginalName = entry.originalName;
             item.cachedArtRotations = paths.Length == 4
@@ -481,12 +484,12 @@ internal sealed partial class CustomItemEditorUI
         if (CurrentItem == null || preview == null) return;
         try
         {
-            PublishItemArt(CurrentItem, GetPackFolder(), CachePackId);
+            PublishItemArt(CurrentItem, GetPackFolder(), CachePackId, new PackArtLookup());
             ReloadArtLibrary(); status = "Art added to the shared library; pack files are unchanged.";
         }
         catch (Exception error) { status = "Cannot publish art: " + error.Message; }
     }
-    private void PublishItemArt(ItemDefinition item, string folder, string packId)
+    private void PublishItemArt(ItemDefinition item, string folder, string packId, PackArtLookup lookup)
     {
         if (item.useCloneVisuals) throw new InvalidDataException("Base-game visuals are inherited, not exported to the art library.");
         bool model = !string.IsNullOrWhiteSpace(item.model);
@@ -495,12 +498,12 @@ internal sealed partial class CustomItemEditorUI
         var pngs = new List<byte[]>();
         var encoded = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         int count = item.furniture?.turnable == true ? 4 : 1;
-        string main = model ? ItemPackLoader.FindReadableGlbCachePath(folder, packId, item.id ?? "") : ResolveAsset(folder, source);
+        string main = model ? lookup.Find(folder, packId, item.id ?? "", "", WarnCache) : ResolveAsset(folder, source);
         for (int i = 0; i < count; i++)
         {
             string? directional = item.furniture?.rotationSprites?.GetPath(i);
             string path = i == 0 ? main : model
-                ? ItemPackLoader.FindReadableGlbCachePath(folder, packId, item.id ?? "", "__furniture_" + FurnitureRotationNames[i].ToLowerInvariant())
+                ? lookup.Find(folder, packId, item.id ?? "", "__furniture_" + FurnitureRotationNames[i].ToLowerInvariant(), WarnCache)
                 : string.IsNullOrWhiteSpace(directional) ? main : ResolveAsset(folder, directional!);
             if (encoded.TryGetValue(path, out var bytes))
             {
@@ -516,7 +519,7 @@ internal sealed partial class CustomItemEditorUI
             finally { Destroy(texture); }
         }
         SharedArtLibrary.Publish(item.artOriginalName ?? (model ? SharedArtLibrary.OriginalModelName(modelPath) : Path.GetFileNameWithoutExtension(source)),
-            Path.GetFileName(source), pngs, modelPath != null && File.Exists(modelPath) ? SharedArtLibrary.FileHash(modelPath) : null);
+            Path.GetFileName(source), pngs, modelPath != null && File.Exists(modelPath) ? lookup.Hashes.Get(modelPath).Hex : null);
     }
     private void IndexExistingArt()
     {
@@ -531,6 +534,7 @@ internal sealed partial class CustomItemEditorUI
         // before doing IO, and release temporary textures between items.
         yield return null;
         int count = 0, skipped = 0;
+        var lookup = new PackArtLookup();
         foreach (PackDocument pack in packs)
             foreach (ItemDefinition? item in (pack.Pack.items ?? new List<ItemDefinition?>()).ToArray())
             {
@@ -539,7 +543,7 @@ internal sealed partial class CustomItemEditorUI
                 {
                     string folder = pack.Workspace.Folder;
                     if (folder.Length == 0 || !Directory.Exists(folder)) { skipped++; continue; }
-                    PublishItemArt(item, folder, pack.Workspace.CacheId(pack.Pack.packId ?? "")); count++;
+                    PublishItemArt(item, folder, pack.Workspace.CacheId(pack.Pack.packId ?? ""), lookup); count++;
                 }
                 catch (Exception error) { skipped++; Plugin.Log.LogWarning("Art index skipped '" + item.id + "': " + error.Message); }
                 status = $"Indexing art: {count} indexed; {skipped} skipped.";
